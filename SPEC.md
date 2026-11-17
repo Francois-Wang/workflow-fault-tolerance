@@ -50,12 +50,13 @@ Invariants a correct strategy must satisfy under the failure model: no duplicate
 ## Measurements
 
 - Correctness by failure point (experiment 1) and under random faults with seeds 1–5 (experiment 2).
+- The same failure-point matrix against a real server process killed with `SIGKILL` (experiment 5), and asynchronous external kills with concurrent clients (experiment 6).
 - Recovery: time from first failure to a completed reply, and effect attempts beyond the required `n` (experiment 3).
-- Steady-state cost without failures: throughput, p50/p99 latency, progress-store writes and bytes per workflow, sink bytes per workflow (experiment 4).
+- Steady-state cost without failures: throughput, p50/p99 latency, progress-store writes and bytes per workflow, sink bytes per workflow (experiment 4), with repeated interleaved runs (experiment 7).
 
 ## Simplifications to be aware of
 
-- A crash is simulated in-process: the executor's stack is unwound and its state discarded. It is not a real `kill -9` of an OS process, and the correctness experiments keep the "durable" logs in memory outside the executor. Only the performance experiment writes real files.
-- A crash aborts one workflow's executor, not every in-flight workflow. Workflows share no volatile state, so this does not change per-workflow correctness, but it does not model the recovery load of a whole-process restart.
+- The harness has two crash modes that run the same engine code. **Simulated** (experiments 1–4): the executor's stack is unwound in-process and its state discarded; the "durable" logs live in memory outside the executor, except in the performance experiment, which writes real files. One crash aborts one workflow. **Real process** (experiments 5–6): the server is a separate OS process with its progress log on disk, rebuilt by log replay at startup; a crash is `SIGKILL`, either self-sent at a named fault point or sent by the harness at arbitrary times, and it aborts every in-flight workflow. The sink lives in the harness process and is reached over a Unix socket.
+- `SIGKILL` models a process crash, not power loss: data already written to the log file survives even without fsync.
 - The durable logs take one lock per write with no group commit, so throughput does not scale with concurrency when fsync is on.
 - Load is closed-loop (fixed number of clients). An open-loop request-rate sweep is not implemented.

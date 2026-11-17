@@ -2,6 +2,7 @@ package main
 
 import (
 	"math/rand"
+	"os"
 	"testing"
 )
 
@@ -11,7 +12,7 @@ func run1(st Strategy, pt string, step int, dup bool) Verdict {
 	if pt != "" {
 		f = &Fault{point: pt, step: step}
 	}
-	o := runClient(s, "wf", f, dup, 10)
+	o := runClient(s, nil, "wf", f, dup, 10)
 	return oracle(s.sink, "wf", 3, o)
 }
 
@@ -51,10 +52,37 @@ func TestReplayable(t *testing.T) {
 	once := func() Verdict {
 		s := newSystem(Steps, 6, "", false, 0, false)
 		f := &Fault{rng: rand.New(rand.NewSource(42)), p: 0.2, max: 20}
-		return oracle(s.sink, "wf", 6, runClient(s, "wf", f, false, 100))
+		return oracle(s.sink, "wf", 6, runClient(s, nil, "wf", f, false, 100))
 	}
 	a, b := once(), once()
 	if a != b {
 		t.Fatalf("not deterministic: %+v vs %+v", a, b)
+	}
+}
+
+// The test binary doubles as the real server process.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		serveMain(os.Args[2:])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// A real server process killed with SIGKILL shows the same boundary.
+func TestRealSIGKILL(t *testing.T) {
+	for _, c := range []struct {
+		st      Strategy
+		wantDup int
+	}{{Steps, 1}, {StepsIdem, 0}} {
+		p := newProc(c.st, 3, false, false, 0)
+		p.spawn()
+		o := runClient(p, nil, "wf", &Fault{point: "after_effect", step: 1}, false, 10)
+		v := oracle(p.sink, "wf", 3, o)
+		kills := len(p.restarts)
+		p.stop()
+		if v.Dup != c.wantDup || v.Missing != 0 || !v.Recovered || kills != 1 {
+			t.Errorf("%s: got %+v with %d kills", c.st, v, kills)
+		}
 	}
 }

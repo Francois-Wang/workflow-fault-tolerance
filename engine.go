@@ -7,7 +7,9 @@ import (
 	"math/rand"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -40,10 +42,18 @@ type Event struct {
 type Trace struct {
 	mu     sync.Mutex
 	events []Event
+	// remote, if set, forwards events to the harness process instead of
+	// recording them locally (used by the real server process, which may be
+	// killed at any moment and so cannot own the trace).
+	remote func(kind, wf string, step int, detail string)
 }
 
 func (t *Trace) add(kind, wf string, step int, detail string) {
 	if t == nil {
+		return
+	}
+	if t.remote != nil {
+		t.remote(kind, wf, step, detail)
 		return
 	}
 	t.mu.Lock()
@@ -163,6 +173,46 @@ type Store struct {
 	wal       *WAL
 }
 
+// openStore opens (or creates) an on-disk progress log and rebuilds the
+// in-memory tables by replaying it. A torn final record (no newline) is
+// discarded and truncated away.
+func openStore(path string, fsync bool) *Store {
+	st := &Store{responses: map[string]Response{}, steps: map[string][]int{}, wal: &WAL{fsync: fsync}}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		panic(err)
+	}
+	good := 0
+	for good < len(data) {
+		nl := strings.IndexByte(string(data[good:]), '\n')
+		if nl < 0 {
+			break
+		}
+		f := strings.Fields(string(data[good : good+nl]))
+		good += nl + 1
+		switch {
+		case len(f) == 3 && f[0] == "resp":
+			v, _ := strconv.Atoi(f[2])
+			st.responses[f[1]] = Response{Completed: true, Value: v}
+		case len(f) == 4 && f[0] == "step":
+			v, _ := strconv.Atoi(f[3])
+			st.steps[f[1]] = append(st.steps[f[1]], v)
+		}
+	}
+	fh, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	if err := fh.Truncate(int64(good)); err != nil {
+		panic(err)
+	}
+	if _, err := fh.Seek(int64(good), 0); err != nil {
+		panic(err)
+	}
+	st.wal.f = fh
+	return st
+}
+
 func (st *Store) GetResponse(id string) (Response, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -232,12 +282,25 @@ var errLost = errors.New("reply lost")
 
 // ---------------------------------------------------------------- server / engine
 
+// Effector is how the engine reaches the effect sink: directly in the
+// in-process simulation, over a socket in the real-process harness.
+type Effector interface {
+	Apply(wf string, step int, key string, tr *Trace) int
+}
+
+// Handler is anything a client can send a request to.
+type Handler interface {
+	Handle(id string, f *Fault) (Response, error)
+}
+
 type Server struct {
 	strat Strategy
 	n     int // steps per workflow
 	store *Store
-	sink  *Sink
+	sink  *Sink    // set only when the sink lives in this process
+	eff   Effector // where effects are sent
 	tr    *Trace
+	kill  bool // true: a fault sends this OS process SIGKILL; false: simulated crash
 }
 
 func newSystem(strat Strategy, n int, dir string, fsync bool, latency time.Duration, trace bool) *Server {
@@ -250,6 +313,7 @@ func newSystem(strat Strategy, n int, dir string, fsync bool, latency time.Durat
 		sink: &Sink{idempotent: strat == StepsIdem, value: map[string]int{}, applied: map[string]int{},
 			attempts: map[string]int{}, keys: map[string]int{}, wal: newWAL(kp, fsync), latency: latency},
 	}
+	s.eff = s.sink
 	if trace {
 		s.tr = &Trace{}
 	}
@@ -258,6 +322,11 @@ func newSystem(strat Strategy, n int, dir string, fsync bool, latency time.Durat
 
 func (s *Server) at(id string, f *Fault, point string, step int) {
 	if f.Hit(point, step) {
+		if s.kill {
+			s.tr.add("crash", id, step, fmt.Sprintf("%s: server pid %d sends itself SIGKILL", point, os.Getpid()))
+			syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {} // never runs past the kill
+		}
 		s.tr.add("crash", id, step, point)
 		panic(crashSig{point})
 	}
@@ -311,12 +380,12 @@ func (s *Server) run(id string, f *Fault) Response {
 			s.tr.add("commit", id, i, "step recorded BEFORE its effect")
 			s.at(id, f, "after_commit", i)
 			s.at(id, f, "before_effect", i)
-			val = s.sink.Apply(id, i, key, s.tr)
+			val = s.eff.Apply(id, i, key, s.tr)
 			s.at(id, f, "after_effect", i)
 			continue
 		}
 		s.at(id, f, "before_effect", i)
-		val = s.sink.Apply(id, i, key, s.tr)
+		val = s.eff.Apply(id, i, key, s.tr)
 		s.at(id, f, "after_effect", i)
 		s.at(id, f, "before_commit", i)
 		if s.strat.tracksSteps() {
@@ -345,13 +414,13 @@ type Outcome struct {
 	Recovery  time.Duration // first failure -> completed reply
 }
 
-func runClient(s *Server, id string, f *Fault, dup bool, maxAttempts int) Outcome {
+func runClient(s Handler, tr *Trace, id string, f *Fault, dup bool, maxAttempts int) Outcome {
 	var o Outcome
 	t0 := time.Now()
 	var tFail time.Time
 	for o.Attempts < maxAttempts {
 		o.Attempts++
-		s.tr.add("request", id, -1, "attempt "+strconv.Itoa(o.Attempts))
+		tr.add("request", id, -1, "attempt "+strconv.Itoa(o.Attempts))
 		r, err := s.Handle(id, f)
 		if err == nil {
 			o.Replies = append(o.Replies, r)
@@ -367,7 +436,7 @@ func runClient(s *Server, id string, f *Fault, dup bool, maxAttempts int) Outcom
 		o.Recovery = time.Since(tFail)
 	}
 	if dup && o.Recovered {
-		s.tr.add("request", id, -1, "duplicate request with the same ID")
+		tr.add("request", id, -1, "duplicate request with the same ID")
 		if r, err := s.Handle(id, nil); err == nil {
 			o.Replies = append(o.Replies, r)
 		}

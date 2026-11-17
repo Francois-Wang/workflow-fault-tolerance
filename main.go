@@ -65,7 +65,7 @@ func matrix() {
 			if p.name != "none" && p.name != "dup_request" {
 				f = &Fault{point: p.name, step: p.step}
 			}
-			o := runClient(s, id, f, p.name == "dup_request", 10)
+			o := runClient(s, s.tr, id, f, p.name == "dup_request", 10)
 			v := oracle(s.sink, id, n, o)
 			s.tr.add("oracle", id, -1, fmt.Sprintf("duplicate=%d missing=%d incorrect_responses=%d recovered=%v", v.Dup, v.Missing, v.Incorrect, v.Recovered))
 			must(s.tr.save(fmt.Sprintf("traces/%s__%s.jsonl", st, strings.ReplaceAll(p.String(), ":", "_"))))
@@ -109,7 +109,7 @@ func random() {
 					rng := rand.New(rand.NewSource(int64(h.Sum64())))
 					dup := rng.Float64() < p
 					f := &Fault{rng: rng, p: p, max: 20}
-					o := runClient(s, id, f, dup, 100)
+					o := runClient(s, nil, id, f, dup, 100)
 					v := oracle(s.sink, id, n, o)
 					d, m, ic, att = d+v.Dup, m+v.Missing, ic+v.Incorrect, att+o.Attempts
 					if !v.Recovered {
@@ -150,7 +150,7 @@ func recovery() {
 			extra := 0
 			for r := 0; r < 15; r++ {
 				s := newSystem(st, n, "", false, time.Millisecond, false)
-				o := runClient(s, "wf", &Fault{point: "after_effect", step: n - 1}, false, 10)
+				o := runClient(s, nil, "wf", &Fault{point: "after_effect", step: n - 1}, false, 10)
 				ds = append(ds, o.Recovery)
 				extra = s.sink.attempts["wf"] - n
 			}
@@ -190,7 +190,7 @@ func perf() {
 						go func(w int) {
 							defer wg.Done()
 							for k := 0; time.Now().Before(deadline); k++ {
-								o := runClient(s, fmt.Sprintf("w%d-%d", w, k), nil, false, 1)
+								o := runClient(s, nil, fmt.Sprintf("w%d-%d", w, k), nil, false, 1)
 								lats[w] = append(lats[w], o.Latency)
 							}
 						}(w)
@@ -216,6 +216,10 @@ func perf() {
 func main() {
 	must(os.MkdirAll("results", 0o755))
 	must(os.MkdirAll("traces", 0o755))
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		serveMain(os.Args[2:]) // real server process, started by the harness
+		return
+	}
 	which := "all"
 	if len(os.Args) > 1 {
 		which = os.Args[1]
@@ -231,5 +235,14 @@ func main() {
 	}
 	if which == "all" || which == "perf" {
 		perf()
+	}
+	if which == "perfrep" {
+		perfrep()
+	}
+	if which == "real" || which == "realmatrix" {
+		realMatrix()
+	}
+	if which == "real" || which == "realkill" {
+		realKill()
 	}
 }

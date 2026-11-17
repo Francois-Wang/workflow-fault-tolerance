@@ -5,9 +5,11 @@ Go prototype comparing recovery mechanisms for a stateful workflow whose effects
 - [SPEC.md](SPEC.md) — one-page technical specification: workflow, strategies, failure model, oracle, simplifications.
 - [RESULTS.md](RESULTS.md) — what the experiments show, with tables and plots.
 - [engine.go](engine.go) — engine, progress store, effect sink, fault injector, client, oracle.
-- [main.go](main.go) — the four experiments.
+- [main.go](main.go) — experiments 1–4 (in-process simulation).
+- [proc.go](proc.go) — real-process harness: a server process killed with `SIGKILL`, and experiments 5–6.
+- [perfrep.go](perfrep.go) — experiment 7, repeated performance runs.
 - [engine_test.go](engine_test.go) — tests pinning the boundary results.
-- `results/` — CSVs, markdown tables, plots. `traces/` — one JSONL trace per (strategy, failure point).
+- `results/` — CSVs, markdown tables, plots. `traces/` — one JSONL trace per (strategy, failure point) from the simulation; `traces-real/` — the same from real process kills.
 
 ## Run
 
@@ -23,6 +25,14 @@ go run . all
 python3 plots.py
 ```
 
-`go run . matrix | random | recovery | perf` runs one experiment. The correctness experiments are deterministic: random-fault runs use seeds 1–5 and derive each workflow's fault stream from `hash(seed, workflow ID)`. Timing numbers (recovery, perf) vary by machine.
+```bash
+go run . real
+```
+
+```bash
+go run . perfrep
+```
+
+`go run . all` runs experiments 1–4; `real` runs 5–6 (starts and kills real server processes); `perfrep` runs 7. `go run . matrix | random | recovery | perf | realmatrix | realkill` runs one experiment. The correctness experiments are deterministic: random-fault runs use seeds 1–5 and derive each workflow's fault stream from `hash(seed, workflow ID)`. Timing numbers (recovery, perf) vary by machine.
 
 Requires Go 1.22+; plots need Python 3 with matplotlib.
