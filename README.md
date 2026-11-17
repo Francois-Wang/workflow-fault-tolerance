@@ -10,6 +10,7 @@ Go prototype comparing recovery mechanisms for a stateful workflow whose effects
 - [perfrep.go](perfrep.go) — experiment 7, repeated performance runs.
 - [sinkproc.go](sinkproc.go) — a sink that runs as its own process and can crash (experiment 9), and checkpointing (experiment 10).
 - [load.go](load.go) — group commit (experiment 11) and the open-loop request-rate sweep (experiment 12).
+- [diag.go](diag.go) — diagnostics for the group-commit gap (experiment 13) and the throughput drop past capacity (experiment 14).
 - [engine_test.go](engine_test.go) — tests pinning the boundary results.
 - `results/` — CSVs, markdown tables, plots. `traces/` — one JSONL trace per (strategy, failure point) from the simulation; `traces-real/` — the same from real process kills; `traces-sink/` — the sink's log for each sink-crash run.
 
@@ -39,6 +40,10 @@ go run . perfrep
 go run . load
 ```
 
-`go run . all` runs experiments 1–4; `real` runs 5, 6, 8, 9 and 10 (starts and kills real server and sink processes); `perfrep` runs 7; `load` runs 11 and 12. `go run . matrix | random | recovery | perf | realmatrix | realkill | realreplay | sinkcrash | checkpoint | groupcommit | openloop` runs one experiment. The correctness experiments are deterministic: random-fault runs use seeds 1–5 and derive each workflow's fault stream from `hash(seed, workflow ID)`. Timing numbers (recovery, perf) vary by machine.
+```bash
+go run . diag
+```
+
+`go run . all` runs experiments 1–4; `real` runs 5, 6, 8, 9 and 10 (starts and kills real server and sink processes); `perfrep` runs 7; `load` runs 11 and 12; `diag` runs 13 and 14. `go run . matrix | random | recovery | perf | realmatrix | realkill | realreplay | sinkcrash | checkpoint | groupcommit | openloop | gcdiag | alternation | overload` runs one experiment. The correctness experiments are deterministic: random-fault runs use seeds 1–5 and derive each workflow's fault stream from `hash(seed, workflow ID)`. Timing numbers (recovery, perf) vary by machine.
 
 Requires Go 1.22+; plots need Python 3 with matplotlib.

@@ -106,12 +106,15 @@ type WAL struct {
 
 	closed  atomic.Bool  // set by a benchmark to let queued writers drain without I/O
 	maxSync atomic.Int64 // longest single fsync, nanoseconds
+	syncNs  atomic.Int64 // total time spent inside fsync
+	waitNs  atomic.Int64 // total time callers spent inside commit (queueing + write + fsync)
 }
 
 func (w *WAL) sync() {
 	t0 := time.Now()
 	w.f.Sync()
 	d := int64(time.Since(t0))
+	w.syncNs.Add(d)
 	for {
 		m := w.maxSync.Load()
 		if d <= m || w.maxSync.CompareAndSwap(m, d) {
@@ -132,9 +135,20 @@ func newWAL(path string, fsync bool) *WAL {
 	return w
 }
 
+// counts returns records committed and fsyncs performed so far.
+func (w *WAL) counts() (writes, fsyncs int64) {
+	w.mu.Lock()
+	w.gmu.Lock()
+	defer w.mu.Unlock()
+	defer w.gmu.Unlock()
+	return w.writes, w.fsyncs
+}
+
 // commit makes rec durable before returning. Callers must not hold a lock
 // that other writers need, or group commit cannot batch.
 func (w *WAL) commit(rec string) {
+	t0 := time.Now()
+	defer func() { w.waitNs.Add(int64(time.Since(t0))) }()
 	if w.group {
 		w.commitGroup(rec)
 		return

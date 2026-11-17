@@ -264,4 +264,13 @@ func main() {
 	if which == "load" || which == "openloop" {
 		openLoop()
 	}
+	if which == "diag" || which == "gcdiag" {
+		gcDiag()
+	}
+	if which == "diag" || which == "alternation" {
+		fsyncAlternation()
+	}
+	if which == "diag" || which == "overload" {
+		overloadDiag()
+	}
 }

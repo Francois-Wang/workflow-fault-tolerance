@@ -53,6 +53,7 @@ Invariants a correct strategy must satisfy under the failure model: no duplicate
 - The same failure-point matrix against a real server process killed with `SIGKILL` (experiment 5), and asynchronous external kills with concurrent clients (experiment 6).
 - Restart time against log size (experiment 8) and with checkpointing (experiment 10); sink crashes (experiment 9).
 - Throughput and latency with group commit (experiment 11) and under an open-loop request-rate sweep (experiment 12).
+- Diagnostics (experiments 13–14): each log records time spent in fsync, records per fsync and the time callers wait inside a commit; the open-loop run is repeated with an admission limit on workflows in progress.
 - Recovery: time from first failure to a completed reply, and effect attempts beyond the required `n` (experiment 3).
 - Steady-state cost without failures: throughput, p50/p99 latency, progress-store writes and bytes per workflow, sink bytes per workflow (experiment 4), with repeated interleaved runs (experiment 7).
 

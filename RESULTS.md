@@ -1,6 +1,6 @@
 # Results: which recovery mechanism is sufficient for which failure?
 
-All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17 by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7) and `go run . load` (experiments 11 and 12). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5 and 9 are deterministic; experiment 6 and all timing numbers depend on the machine and the run.
+All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17 by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7) `go run . load` (experiments 11 and 12) and `go run . diag` (experiments 13 and 14). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5 and 9 are deterministic; experiment 6 and all timing numbers depend on the machine and the run.
 
 ## Summary
 
@@ -306,7 +306,7 @@ By default each durable write takes the log's lock and does its own fsync, so wi
 | steps-idem | 32 | 63 | 509 | 8.1× | 713 → 77 | 8.0 → 0.7 |
 
 - **Group commit removes most of the fsync cost under concurrency**: 8–15× more throughput and 5–12× lower p99 at 32 clients. With one client there is nothing to batch, so it changes nothing.
-- **Step tracking still costs more than retries, and the gap widens with group commit.** At 32 clients `steps` reaches about a third of `retry`'s throughput, compared with about half at 1 client in experiment 7. A likely reason, which I have not verified: each step of `steps` waits for two fsyncs in a row (sink, then progress store), and its writes are split between two logs, so each batch is smaller than in `retry`, which writes only to the sink.
+- **Step tracking still costs more than retries, and the gap widens with group commit.** At 32 clients `steps` reaches about a third of `retry`'s throughput, compared with about half at 1 client in experiment 7. Experiment 13 explains why: twice as many durable writes in sequence per workflow, and on this disk the two logs' fsyncs collide and take about twice as long each.
 - **The idempotency key still costs nothing measurable**: `steps-idem` is within 6% of `steps` in every row, in both directions.
 
 ## Experiment 12: request rate (open loop)
@@ -360,12 +360,73 @@ SUSTAIN true steps-idem 800
 What this shows:
 
 - **Without group commit, every strategy has a hard capacity limit and collapses past it.** The highest offered rate at which every seed completed every request with p99 under 100 ms was 50 wf/s for `retry` and `dedup` and 25 wf/s for `steps` and `steps-idem`. Just above that, latency jumps from tens of milliseconds to seconds and most requests are still unanswered when the run ends. Step tracking's limit is about half of `retry`'s, matching its doubled number of durable writes.
-- **Completions fall as the offered rate rises past capacity** (for example `retry`: 74 completed per second at 200 offered, fewer at 400 and 800). A likely reason, which I have not verified: there is no admission control, so all queued requests share the log lock and every workflow advances a little at a time, which delays every workflow's completion instead of finishing some.
+- **Completions fall as the offered rate rises past capacity** (for example `retry`: 74 completed per second at 200 offered, fewer at 400 and 800). Experiment 14 explains why: with no admission control the disk keeps doing about the same number of writes per second, but spreads them across every workflow that has arrived, so few of them finish.
 - **With group commit, all four strategies kept up with every rate tested, up to 800 wf/s, with p99 under 85 ms.** Latency rises a little with load and then levels off, because larger batches amortise each fsync over more records. The capacity limit with group commit is above 800 wf/s and was not found.
 - Under group commit, step tracking's p99 is about 50 ms higher than `retry`'s at 100 wf/s and above, and `steps-idem` stays within a few milliseconds of `steps`.
 - The longest single fsync in any run was 94 ms.
 
 An earlier single-seed run of this experiment showed `retry` completing only 73% of requests at 50 wf/s while completing all of them at 100 wf/s. That did not recur in any of the three seeds here. I suspected long fsync stalls and added the longest-fsync measurement to check, but the stalls observed here (at most 94 ms) are too short to explain a run where the median latency was over a second, so the cause of that one result is not identified.
+
+## Experiment 13: why step tracking gains less from group commit
+
+Experiment 11 left this open: with group commit at 32 clients, `steps` reached about a third of `retry`'s throughput, against about half with one client. Here each log records how long its fsyncs take, how many records each fsync covers, and how long each caller waits inside a commit. Fsync on, workflow length 4, group commit, 1 s per run, 5 repetitions with the strategies interleaved. Source: [results/gc_diag.csv](results/gc_diag.csv), [results/gc_diag.md](results/gc_diag.md).
+
+| strategy | clients | wf/s | mean latency (ms) | durable waits per workflow | records per fsync | mean fsync (ms) | mean wait per record (ms) | latency predicted from waits (ms) |
+|---|---|---|---|---|---|---|---|---|
+| retry | 1 | 136 | 7.4 | 4 | 1.0 | 1.79 | 1.83 | 7.3 |
+| steps | 1 | 77 | 13.1 | 8 | 1.0 | 1.54 (sink), 1.66 (progress) | 1.57, 1.69 | 13.0 |
+| retry | 32 | 1,540 | 20.6 | 4 | 16.2 | 2.55 | 5.14 | 20.6 |
+| dedup | 32 | 746 | 42.1 | 5 | 14.2 (sink), 4.1 (progress) | 4.56, 4.57 | 8.67, 7.33 | 42.0 |
+| steps | 32 | 525 | 60.4 | 8 | 10.7, 10.5 | 4.74, 4.69 | 7.56, 7.41 | 59.9 |
+
+**A workflow's time is almost entirely spent waiting for durable writes.** Latency predicted as (waits per workflow × mean wait per record) matches measured latency within 1% in every row. So any throughput gap comes from the number of waits or the length of each wait.
+
+- **With 1 client, the gap is only the number of waits.** Step tracking waits for 8 durable writes per workflow instead of 4, each fsync takes about the same time, and its throughput is 1.8× lower.
+- **With 32 clients, each wait also gets longer.** Step tracking's fsyncs take 4.7 ms against 2.55 ms for `retry`. 8 waits × 7.5 ms against 4 × 5.1 ms gives the 2.9× gap: 2× from twice as many waits, about 1.5× from each wait being longer.
+- **The cause of the longer fsyncs is that this disk does not overlap fsyncs on two files.** A direct test (below) fsyncs one, two or four files in tight loops at the same time. With two files, each fsync takes 4.9 ms instead of 2.6 ms, and the total number of fsyncs per second barely rises (379 → 390). `retry` writes only to the sink's log, so it never competes with itself; `dedup` and `steps` keep two logs fsyncing at once.
+
+| files fsyncing at the same time | mean fsync (ms) | total fsyncs per second |
+|---|---|---|
+| 1 | 2.57 | 379 |
+| 2 | 4.90 | 390 |
+| 4 | 7.71 | 497 |
+
+Source: [results/fsync_interference.csv](results/fsync_interference.csv). A single writer alternating between two files is not slower than one writing to the same file (2.53 against 2.54 ms, [results/fsync_alternation.csv](results/fsync_alternation.csv)), so the cost comes from fsyncs overlapping in time, not from switching files.
+
+- The same effect explains `dedup`: one extra durable write per workflow halves its throughput at 32 clients, because that write goes to a second file whose fsyncs collide with the sink's.
+- **This part of the cost is an artefact of putting both logs on one laptop disk.** In a real deployment the effect sink is a different system on different storage, and its fsyncs would not collide with the engine's. The 2× from twice as many sequential waits would remain.
+- My earlier guess in experiment 11 (two fsyncs in a row per step, and smaller batches) was half right: the number of waits accounts for 2×, but batch size matters only through fsync collisions, not directly.
+
+An earlier, non-interleaved run of this diagnosis also showed slower fsyncs for `steps` with a single client (2.9 against 1.9 ms). The interleaved rerun above did not, so that was drift between runs.
+
+## Experiment 14: why completions fall past capacity
+
+Experiment 12 left this open: without group commit, once the offered rate passes capacity, the number of workflows completed per second goes **down** as the rate goes up. Here the same open-loop workload (one fsync per write, length 4, Poisson arrivals for 2 s plus 1 s grace, seeds 1–3) runs with and without an **admission limit** of at most 4 workflows in progress; extra requests wait in a queue before starting. Every durable write is counted, whether or not its workflow finished. Values are medians over the three seeds; "completed per s" divides by the full 3 s, so it reads below the offered rate even when nothing is lost. Source: [results/overload_diag.csv](results/overload_diag.csv), [results/overload_diag.md](results/overload_diag.md).
+
+| strategy | admission | offered wf/s | completed per s | durable writes per s | writes per completed workflow | started but unfinished at end |
+|---|---|---|---|---|---|---|
+| retry | none | 100 | 64 | 256 | 4.0 | 0 |
+| retry | none | 200 | 61 | 397 | 6.6 | 188 |
+| retry | none | 400 | 25 | 391 | 15.7 | 704 |
+| retry | none | 800 | 5 | 368 | 77.2 | 1,595 |
+| retry | at most 4 | 200 | 96 | 385 | 4.0 | 4 |
+| retry | at most 4 | 400 | 92 | 372 | 4.0 | 4 |
+| retry | at most 4 | 800 | 87 | 350 | 4.0 | 4 |
+| steps | none | 100 | 31 | 360 | 11.6 | 69 |
+| steps | none | 200 | 18 | 349 | 19.3 | 314 |
+| steps | none | 400 | 4 | 284 | 69.2 | 787 |
+| steps | none | 800 | 1 | 254 | 295.2 | 1,620 |
+| steps | at most 4 | 100 | 56 | 454 | 8.1 | 4 |
+| steps | at most 4 | 200 | 53 | 429 | 8.1 | 4 |
+| steps | at most 4 | 800 | 57 | 459 | 8.1 | 4 |
+
+Rows at 25 and 50 wf/s, where both versions keep up, are in the full table.
+
+**The disk keeps doing roughly the same amount of work; it is spread over too many workflows.** Without a limit, `retry` sustains 370–400 durable writes per second at every rate past capacity, but those writes go to every workflow that has arrived. Each workflow needs 4 writes in sequence and waits its turn behind all the others for each one, so at 800 wf/s about 1,600 workflows are started and unfinished, and 77 writes are spent per workflow that completes. With at most 4 workflows in progress, the same writes per second finish workflows one after another: completions stay at capacity (87–96 wf/s for `retry`, 53–57 for `steps`) at every offered rate, with exactly the minimum writes per completed workflow.
+
+- For `steps` without a limit, the raw write rate also drops by about 30% at the highest rates (360 → 254 per second). Some throughput is therefore lost to contention among the thousands of waiting requests, not just to spreading. The admission limit recovers it (429–459 per second).
+- **Admission control preserves throughput, not latency.** With the limit, extra requests wait in the queue, and the median latency of completed requests still rises to about 1 s at the highest rates (full table). Keeping latency bounded would need the system to reject requests past capacity (load shedding), which I did not test.
+- This does not affect correctness: no workflow produced a duplicate or missing effect in any run, because nothing crashed. It matters for recovery, though: after a crash under overload, every one of those started-but-unfinished workflows is interrupted at once.
 
 ## The targeted improvement
 
@@ -388,12 +449,13 @@ An earlier single-seed run of this experiment showed `retry` completing only 73%
 - Every workload is synthetic: the effect is "increment a counter by one", and every step is deterministic. A step whose effect depends on non-deterministic input would need its input recorded before the effect for a replay to be safe.
 - Experiment 6 counts depend on OS timing and are not exactly reproducible; experiments 1, 2, 5 and 9 are deterministic.
 - Performance numbers come from one laptop (Apple silicon, macOS, where Go's fsync issues `F_FULLFSYNC`). Experiment 7 repeats each cell 5 times, experiments 11 and 12 three times, and experiment 4 once.
-- The open-loop runs (experiment 12) are short: 2 s of arrivals per cell. The highest rate tested was 800 wf/s, so the group-commit capacity limit was not reached.
+- Experiment 13's explanation of the group-commit gap rests partly on how this laptop's disk handles concurrent fsyncs on two files; other storage may behave differently.
+- The open-loop runs (experiments 12 and 14) are short: 2 s of arrivals per cell. The highest rate tested was 800 wf/s, so the group-commit capacity limit was not reached.
 
 ## Suggested next steps
 
 1. Kill the server and the sink in the same run, at independent times.
 2. Add a retention window to the sink's key table and measure duplicates against window length for a given distribution of late repeated requests.
 3. Make checkpointing periodic and measure its effect on steady-state latency.
-4. Extend experiment 12 to longer runs and higher rates to find the group-commit capacity limit, and add admission control to test whether it prevents the collapse past capacity. Repeat on Linux, where fsync costs are very different.
+4. Extend experiment 12 to longer runs and higher rates to find the group-commit capacity limit, and test load shedding to bound latency past capacity (experiment 14). Repeat on Linux, and with the progress log and sink on separate disks, to check how much of experiment 13's fsync collision is specific to this machine.
 5. Replace the synthetic counter effect with an effect that has a real external API (for example a mock payment service) and test non-deterministic steps.

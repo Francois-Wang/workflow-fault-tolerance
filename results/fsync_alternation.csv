@@ -1,0 +1,11 @@
+pattern,rep,mean_fsync_ms,fsyncs_per_s
+1_files,1,2.56,378.5
+2_files,1,2.44,400.2
+1_files,2,2.54,383.0
+2_files,2,2.63,367.1
+1_files,3,2.53,387.7
+2_files,3,2.53,388.1
+1_files,4,2.52,390.2
+2_files,4,2.64,371.5
+1_files,5,2.54,386.7
+2_files,5,2.52,388.7
