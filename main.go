@@ -270,6 +270,18 @@ func main() {
 	if which == "diag" || which == "alternation" {
 		fsyncAlternation()
 	}
+	if which == "followups" || which == "bothcrash" {
+		bothCrash()
+	}
+	if which == "followups" || which == "retention" {
+		retention()
+	}
+	if which == "followups" || which == "periodic" {
+		periodicCheckpoint()
+	}
+	if which == "followups" || which == "highrate" {
+		highRate()
+	}
 	if which == "diag" || which == "overload" {
 		overloadDiag()
 	}

@@ -218,6 +218,27 @@ type Sink struct {
 	keys       map[string]int // idempotency key -> recorded result
 	wal        *WAL
 	latency    time.Duration
+
+	// Optional key expiry: a key older than keyTTL ticks of *clock is
+	// forgotten. Used only by the retention experiment; 0 = keep forever.
+	keyTTL int64
+	clock  *int64
+	keyAt  map[string]int64
+}
+
+// sweepKeys drops expired keys and returns how many remain.
+func (s *Sink) sweepKeys() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keyTTL > 0 {
+		for k, t := range s.keyAt {
+			if *s.clock-t > s.keyTTL {
+				delete(s.keys, k)
+				delete(s.keyAt, k)
+			}
+		}
+	}
+	return len(s.keys)
 }
 
 func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
@@ -227,6 +248,10 @@ func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
 	s.mu.Lock()
 	s.attempts[wf]++
 	if s.idempotent && key != "" {
+		if _, ok := s.keys[key]; ok && s.keyTTL > 0 && *s.clock-s.keyAt[key] > s.keyTTL {
+			delete(s.keys, key) // expired: the sink no longer remembers this effect
+			delete(s.keyAt, key)
+		}
 		if v, ok := s.keys[key]; ok {
 			tr.add("effect_suppressed", wf, step, "idempotency key "+key+" already applied; returning recorded result "+strconv.Itoa(v))
 			s.mu.Unlock()
@@ -241,6 +266,9 @@ func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
 	if s.idempotent && key != "" {
 		// The sink records the key in the same atomic operation as the effect.
 		s.keys[key] = v
+		if s.keyTTL > 0 {
+			s.keyAt[key] = *s.clock
+		}
 		rec += " key=" + key
 	}
 	tr.add("effect", wf, step, fmt.Sprintf("applied (time #%d for this step); resource value=%d", s.applied[sk], v))
@@ -261,6 +289,106 @@ type Store struct {
 	responses map[string]Response
 	steps     map[string][]int // wf -> result of each committed step
 	wal       *WAL
+
+	// Set only for an on-disk store (openStore).
+	n     int      // steps per workflow
+	path  string   // log file
+	order []string // completed workflows, oldest first
+
+	// Periodic checkpoint while running: every ckEvery commits, rewrite the
+	// log from the tables, keeping the ckRetain most recent completed
+	// workflows (0 = all). Commits hold ckmu shared; a checkpoint holds it
+	// exclusively, so it waits for in-flight commits and blocks new ones.
+	ckEvery  int64
+	ckRetain int
+	ckmu     sync.RWMutex
+	since    atomic.Int64
+	ckBusy   atomic.Bool
+	ckCount  int
+	ckNs     int64
+	ckMaxNs  int64
+}
+
+// snapshotLocked rewrites the tables as a compact log image: one record per
+// completed workflow (oldest first) and the step records of unfinished ones.
+// With retain > 0 it first forgets all but the retain most recent completed
+// workflows. Caller holds st.mu.
+func (st *Store) snapshotLocked(retain int) []byte {
+	order := st.order
+	if retain > 0 && len(order) > retain {
+		for _, id := range order[:len(order)-retain] {
+			delete(st.responses, id)
+			delete(st.steps, id)
+		}
+		order = order[len(order)-retain:]
+	}
+	var b bytes.Buffer
+	seen := map[string]bool{}
+	var kept []string
+	for _, id := range order {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if r, ok := st.responses[id]; ok {
+			fmt.Fprintf(&b, "resp %s %d\n", id, r.Value)
+			kept = append(kept, id)
+		} else if sv := st.steps[id]; st.n > 0 && len(sv) >= st.n {
+			fmt.Fprintf(&b, "done %s %d\n", id, sv[len(sv)-1])
+			kept = append(kept, id)
+		}
+	}
+	for id, sv := range st.steps {
+		if len(sv) < st.n {
+			for i, v := range sv {
+				fmt.Fprintf(&b, "step %s %d %d\n", id, i, v)
+			}
+		}
+	}
+	st.order = kept
+	return b.Bytes()
+}
+
+func writeAtomically(path string, data []byte, fsync bool) {
+	tmp, err := os.Create(path + ".tmp")
+	if err != nil {
+		panic(err)
+	}
+	tmp.Write(data)
+	if fsync {
+		tmp.Sync()
+	}
+	tmp.Close()
+	if err := os.Rename(path+".tmp", path); err != nil {
+		panic(err)
+	}
+}
+
+func (st *Store) maybeCheckpoint() {
+	if st.ckEvery <= 0 || st.since.Add(1) < st.ckEvery || !st.ckBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer st.ckBusy.Store(false)
+	t0 := time.Now()
+	st.ckmu.Lock() // waits for in-flight commits, blocks new ones
+	defer st.ckmu.Unlock()
+	st.mu.Lock()
+	img := st.snapshotLocked(st.ckRetain)
+	st.mu.Unlock()
+	writeAtomically(st.path, img, st.wal.fsync)
+	nf, err := os.OpenFile(st.path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	st.wal.f.Close()
+	st.wal.f = nf
+	st.since.Store(0)
+	d := int64(time.Since(t0))
+	st.ckCount++
+	st.ckNs += d
+	if d > st.ckMaxNs {
+		st.ckMaxNs = d
+	}
 }
 
 // openStore opens (or creates) an on-disk progress log and rebuilds the
@@ -307,47 +435,11 @@ func openStore(path string, fsync bool, n int, compact bool, retain int) *Store 
 			order = append(order, f[1])
 		}
 	}
+	st.n, st.path, st.order = n, path, order
 	if compact {
-		if retain > 0 && len(order) > retain {
-			for _, id := range order[:len(order)-retain] {
-				delete(st.responses, id)
-				delete(st.steps, id)
-			}
-			order = order[len(order)-retain:]
-		}
-		var b bytes.Buffer
-		seen := map[string]bool{}
-		for _, id := range order {
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			if r, ok := st.responses[id]; ok {
-				fmt.Fprintf(&b, "resp %s %d\n", id, r.Value)
-			} else if sv := st.steps[id]; len(sv) == n {
-				fmt.Fprintf(&b, "done %s %d\n", id, sv[n-1])
-			}
-		}
-		for id, sv := range st.steps {
-			if len(sv) < n {
-				for i, v := range sv {
-					fmt.Fprintf(&b, "step %s %d %d\n", id, i, v)
-				}
-			}
-		}
-		tmp, err := os.Create(path + ".tmp")
-		if err != nil {
-			panic(err)
-		}
-		tmp.Write(b.Bytes())
-		if fsync {
-			tmp.Sync()
-		}
-		tmp.Close()
-		if err := os.Rename(path+".tmp", path); err != nil {
-			panic(err)
-		}
-		good = b.Len()
+		img := st.snapshotLocked(retain)
+		writeAtomically(path, img, fsync)
+		good = len(img)
 	}
 	fh, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -371,10 +463,16 @@ func (st *Store) GetResponse(id string) (Response, bool) {
 }
 
 func (st *Store) PutResponse(id string, r Response) {
+	st.ckmu.RLock()
 	st.mu.Lock()
 	st.responses[id] = r
+	if st.path != "" {
+		st.order = append(st.order, id)
+	}
 	st.mu.Unlock()
 	st.wal.commit("resp " + id + " " + strconv.Itoa(r.Value))
+	st.ckmu.RUnlock()
+	st.maybeCheckpoint()
 }
 
 func (st *Store) Steps(id string) []int {
@@ -384,10 +482,16 @@ func (st *Store) Steps(id string) []int {
 }
 
 func (st *Store) CommitStep(id string, step, val int) {
+	st.ckmu.RLock()
 	st.mu.Lock()
 	st.steps[id] = append(st.steps[id], val)
+	if st.path != "" && st.n > 0 && len(st.steps[id]) == st.n {
+		st.order = append(st.order, id)
+	}
 	st.mu.Unlock()
 	st.wal.commit("step " + id + " " + strconv.Itoa(step) + " " + strconv.Itoa(val))
+	st.ckmu.RUnlock()
+	st.maybeCheckpoint()
 }
 
 // ---------------------------------------------------------------- fault injection

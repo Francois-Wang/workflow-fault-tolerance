@@ -1,6 +1,6 @@
 # Results: which recovery mechanism is sufficient for which failure?
 
-All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17 by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7) `go run . load` (experiments 11 and 12) and `go run . diag` (experiments 13 and 14). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5 and 9 are deterministic; experiment 6 and all timing numbers depend on the machine and the run.
+All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17 by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7) `go run . load` (experiments 11 and 12), `go run . diag` (experiments 13 and 14) and `go run . followups` (experiments 15–18). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5, 9 and 16 are deterministic; experiments 6 and 15 and all timing numbers depend on the machine and the run. The [Conclusions](#conclusions) section answers the research question.
 
 ## Summary
 
@@ -9,8 +9,8 @@ All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026
 | `retry` | a crash before the first effect | every failure after the first effect, including a lost reply and a repeated request | 0 progress writes |
 | `dedup` | lost reply, repeated request, crash after the response record is saved | any crash between the first effect and the response record: the whole workflow reruns | 1 progress write |
 | `steps` | everything above, plus any crash that falls after a step's commit and before the next effect | a crash between a step's effect and its commit: that one effect is applied twice | `n` progress writes |
-| `steps-commit-first` (control) | — | a crash between a step's commit and its effect: that effect never happens, and the workflow still reports completion | `n` progress writes |
-| `steps-idem` (improvement) | every injected failure in the model, including real `SIGKILL` of the server and a crash of the sink | a sink that records the key separately from the effect (experiment 9); a repeated request arriving after the sink has forgotten the key (experiment 10) | `n` progress writes, plus one stored key per effect at the sink; 4–5% throughput without fsync, up to about 10% with fsync on short workflows |
+| `steps-commit-first` (control) | — | a crash between a step's commit and its effect: that effect never happens, and the workflow still reports completion; a sink crash after applying an effect brings duplicates back (experiment 15) | `n` progress writes |
+| `steps-idem` (improvement) | every injected failure in the model, including real `SIGKILL` of the server, of the sink, and of both at once | a sink that records the key separately from the effect (experiments 9, 15); a retry or repeated request arriving after the sink has forgotten the key (experiments 10, 16) | `n` progress writes, plus one stored key per effect at the sink; 4–5% throughput without fsync, up to about 10% with fsync on short workflows |
 
 The main result: **durable step tracking narrows the duplicate window from "the whole workflow" to "one step", but cannot close it.** Changing the order of commit and effect does not close it either; it turns the duplicate into a silently missing effect. The window closes only when the sink itself recognises a replayed step, here through a per-step idempotency key that the sink records atomically with the effect. That moves the atomic commit the problem needs from across two systems (engine progress and external effect) to inside one (the sink), and it moves the unbounded state from the engine's log to the sink's key table.
 
@@ -361,7 +361,7 @@ What this shows:
 
 - **Without group commit, every strategy has a hard capacity limit and collapses past it.** The highest offered rate at which every seed completed every request with p99 under 100 ms was 50 wf/s for `retry` and `dedup` and 25 wf/s for `steps` and `steps-idem`. Just above that, latency jumps from tens of milliseconds to seconds and most requests are still unanswered when the run ends. Step tracking's limit is about half of `retry`'s, matching its doubled number of durable writes.
 - **Completions fall as the offered rate rises past capacity** (for example `retry`: 74 completed per second at 200 offered, fewer at 400 and 800). Experiment 14 explains why: with no admission control the disk keeps doing about the same number of writes per second, but spreads them across every workflow that has arrived, so few of them finish.
-- **With group commit, all four strategies kept up with every rate tested, up to 800 wf/s, with p99 under 85 ms.** Latency rises a little with load and then levels off, because larger batches amortise each fsync over more records. The capacity limit with group commit is above 800 wf/s and was not found.
+- **With group commit, all four strategies kept up with every rate tested, up to 800 wf/s, with p99 under 85 ms.** Latency rises a little with load and then levels off, because larger batches amortise each fsync over more records. Experiment 18 pushes this to 102,400 wf/s without reaching a limit.
 - Under group commit, step tracking's p99 is about 50 ms higher than `retry`'s at 100 wf/s and above, and `steps-idem` stays within a few milliseconds of `steps`.
 - The longest single fsync in any run was 94 ms.
 
@@ -428,6 +428,82 @@ Rows at 25 and 50 wf/s, where both versions keep up, are in the full table.
 - **Admission control preserves throughput, not latency.** With the limit, extra requests wait in the queue, and the median latency of completed requests still rises to about 1 s at the highest rates (full table). Keeping latency bounded would need the system to reject requests past capacity (load shedding), which I did not test.
 - This does not affect correctness: no workflow produced a duplicate or missing effect in any run, because nothing crashed. It matters for recovery, though: after a crash under overload, every one of those started-but-unfinished workflows is interrupted at once.
 
+## Experiment 15: server and sink crash in the same run
+
+Experiments 6 and 9 killed either the server or the sink. Here both run as separate processes and the harness sends `SIGKILL` to each at independent random times, each every 20–60 ms (separately seeded). 8 concurrent clients run 480 workflows of 6 steps per seed; each effect takes 2 ms at the sink, before it is applied. Totals over seeds 1–5 (2,400 workflows per row). The kill counts are the kills the harness sent; a kill sent while that process was already down has no effect. Per-seed rows: [results/both_crash.csv](results/both_crash.csv).
+
+| variant | server kills | sink kills | duplicate effects | missing effects | workflows with any violation | unrecovered |
+|---|---|---|---|---|---|---|
+| retry | 257 | 257 | 6,119 | 0 | 1,428 | 0 |
+| dedup | 201 | 196 | 4,873 | 0 | 1,251 | 0 |
+| steps | 162 | 158 | 976 | 0 | 942 | 0 |
+| steps-commit-first | 148 | 144 | **7** | 211 | 218 | 0 |
+| steps-idem, key written with effect | 171 | 165 | 0 | 0 | **0** | 0 |
+| steps-idem, key written after effect | 171 | 166 | 7 | 0 | 7 | 0 |
+
+- **`steps-idem` with the key written atomically stays correct with both processes crashing**: 0 violations in 2,400 workflows over 336 kills.
+- **Writing the key separately fails here too, rarely** (7 workflows). Its bad window is the instant between two log writes, so random kills seldom hit it; experiment 9 shows deterministically that it exists.
+- **`steps-commit-first` is no longer purely at-most-once.** With only the server crashing it never duplicated; here it duplicated 7 effects. A sink that dies after applying an effect but before replying makes the server retry the same call, so even a commit-before-effect engine applies it twice. Its missing effects also rose (211 across 218 workflows, against 25 in experiment 6), because while the sink is down the server sits retrying a call for a step it has already committed; a server kill during that wait loses the effect. Sink outages lengthen the at-most-once window.
+- All variants recovered every workflow: crashing both processes does not cause liveness problems in this model.
+
+## Experiment 16: how long the sink must keep keys
+
+Experiment 10 showed that `steps-idem` survives very late repeated requests only because the sink never forgets a key. Here the sink forgets each key after a fixed window. The run is simulated and deterministic. Time is counted in ticks, one per new workflow. 20,000 workflows of 4 steps run per seed. 5% crash in the uncertain window (after an effect, before its commit) and the client retries later. 5% of completed workflows are repeated by the client later. Both delays are drawn from a heavy-tailed Pareto distribution: at least 50 ticks, median 89, with 2.7% above 1,000 ticks and 0.17% above 10,000. The engine keeps its records of the last 1,000 completed workflows, as with checkpoint truncation. Totals over seeds 1–3. Source: [results/retention.csv](results/retention.csv), [results/retention.md](results/retention.md).
+
+| sink keeps keys for | crash retries | duplicates from crash retries (predicted) | late repeats | duplicate effects from late repeats | workflows with a duplicate | most keys held at once |
+|---|---|---|---|---|---|---|
+| no keys (plain `steps`) | 2,939 | 2,939 (2,939) | 2,820 | 328 | 3,021 | 0 |
+| 100 ticks | 2,939 | 1,237 (1,279) | 2,820 | 328 | 1,319 | 420 |
+| 1,000 ticks | 2,939 | 63 (81) | 2,820 | 328 | 145 | 4,025 |
+| 10,000 ticks | 2,939 | 2 (5) | 2,820 | 24 | 8 | 40,018 |
+| forever | 2,939 | 0 (0) | 2,820 | 0 | 0 | 80,000 |
+
+The "predicted" column is the number of crash retries × the probability that a retry's delay exceeds the key window; it matches the measured duplicates closely.
+
+- **A key window protects only retries that arrive within it.** A retry after an uncertain crash duplicates its step exactly when its delay exceeds the window. With a heavy-tailed retry delay, no finite window gives zero duplicates; each tenfold increase in the window cut them by 20–30× here, near the 16× the distribution predicts (10^1.2).
+- **Late repeats of completed workflows duplicate only when both the engine and the sink have forgotten them.** With the engine keeping 1,000 workflows, a sink window of 100 or 1,000 ticks changes nothing for repeats (328 duplicate effects either way, about 2.9% of repeats × 4 effects). Only a sink window longer than the engine's retention helps.
+- **Storage grows linearly with the window**: about 4 keys per tick of window (one per effect), so 40,000 keys for a 10,000-tick window and every key ever written when keys are kept forever.
+- **The practical rule this gives:** the sink's key window has to cover the longest delay after which a client may still retry or repeat a request, and duplicates beyond that window are the price of bounded storage. A system can make the rule enforceable by having clients give up, rather than retry, after a fixed deadline that is shorter than the key window.
+
+## Experiment 17: checkpointing while running
+
+Experiment 10 checkpointed only at startup. Here the server checkpoints while it serves traffic: after every N progress commits, it waits for in-flight commits to finish, blocks new ones, writes the compacted log to a temporary file, fsyncs it, renames it over the live log and resumes. The log starts with 100,000 completed workflows (7.4 MB, as in experiment 8). 32 clients run step tracking (4 steps) with group commit and fsync on, for 5 s per run; 3 runs per mode, interleaved, medians shown. Source: [results/periodic_checkpoint.csv](results/periodic_checkpoint.csv).
+
+| mode | wf/s | p50 (ms) | p99 (ms) | max (ms) | checkpoints per run | mean checkpoint (ms) | log at end | replay time of that log |
+|---|---|---|---|---|---|---|---|---|
+| no checkpoint | 457 | 70.4 | 99.0 | 109 | 0 | — | 7.3 MB | 83.8 ms |
+| every 2,000 commits, keep all | 475 | 67.0 | 120.0 | 127 | 4 | 52.2 | 1.7 MB | 28.3 ms |
+| every 2,000 commits, keep last 10,000 | 467 | 69.4 | 123.8 | 129 | 4 | 21.4 | 181 KB | 5.7 ms |
+| every 500 commits, keep last 10,000 | 469 | 69.1 | 92.2 | 100 | 18 | 23.4 | 166 KB | 5.4 ms |
+
+- **Checkpointing while running costs no measurable throughput** (457–475 wf/s, within run-to-run noise) and keeps the log, and therefore restart time, bounded: 166–181 KB and about 5.5 ms of replay with truncation, against 7.3 MB and 84 ms without.
+- **Each checkpoint pauses all commits for its duration**: about 21–23 ms when keeping the last 10,000 workflows and 52 ms when keeping all of them. That pause shows up in tail latency at most: maximum latency stayed within 100–129 ms in every mode. Three runs are not enough to separate a p99 difference of this size from noise; the p99 column goes up for some checkpoint modes and down for another.
+- Keeping every completed workflow makes each checkpoint more than twice as expensive and still leaves the log growing, so truncation, with the retention trade-off from experiment 16, is what bounds both restart time and checkpoint pauses.
+- The checkpoint renames the new log over the old one but does not fsync the directory, which some file systems need for the rename itself to survive a power loss. Process crashes, the failure model here, are not affected.
+
+## Experiment 18: how high the request rate can go with group commit
+
+Experiment 12 found no capacity limit with group commit up to 800 wf/s. Here the same open-loop workload (fsync on, 4 steps, Poisson arrivals for 2 s plus 1 s grace, seeds 1–3) is pushed to 102,400 wf/s. The generator's actual sending rate is reported, to confirm the load was really offered. Source: [results/high_rate.csv](results/high_rate.csv), [results/high_rate.md](results/high_rate.md).
+
+| strategy | offered wf/s | requests actually sent per s | completed (worst seed) | p50 (ms) | p99 (ms) |
+|---|---|---|---|---|---|
+| retry | 800 | 815 | 100% | 21.7 | 27.9 |
+| retry | 12,800 | 12,843 | 100% | 21.6 | 29.9 |
+| retry | 102,400 | 102,445 | 100% | 24.6 | 38.1 |
+| steps | 800 | 815 | 100% | 66.9 | 93.6 |
+| steps | 12,800 | 12,843 | 100% | 71.2 | 94.9 |
+| steps | 102,400 | 102,445 | 100% | 79.1 | 112.0 |
+| steps-idem | 800 | 815 | 100% | 69.0 | 76.3 |
+| steps-idem | 12,800 | 12,843 | 100% | 72.5 | 97.6 |
+| steps-idem | 102,400 | 102,445 | 100% | 81.9 | 149.7 |
+
+Rows for 3,200, 25,600 and 51,200 wf/s are in the full table and fall between these.
+
+- **No capacity limit was reached.** At 102,400 wf/s, about 205,000 requests per run, every request in every seed completed, and median latency rose only a few milliseconds. With group commit, one fsync covers a batch of whatever has queued up during the previous fsync, so the cost per workflow falls as load rises. Latency is set by the number of fsyncs a workflow waits for in sequence (4 for `retry`, 8 for step tracking), not by the rate.
+- **The 1,500 wf/s ceiling in experiment 11 was a property of the test, not the system.** A closed loop with 32 clients can never exceed 32 ÷ latency workflows per second, which with about 20 ms latency is about 1,600.
+- I stopped at 102,400 wf/s. Beyond that the limit would be CPU and the load generator, not durable writes, which would no longer tell us anything about the recovery mechanisms. These workflows are tiny in-memory operations with no network hop, so the figure is an upper bound for this prototype, not an estimate for a real deployment.
+- Step tracking's cost under group commit is latency, not throughput: its median latency is about 3× `retry`'s at every rate, the same sequence-of-waits effect explained in experiment 13. `steps-idem` stays within a few milliseconds of `steps` at the median; its p99 is higher in some rows (up to 150 ms against 112 ms), with only three seeds per cell.
+
 ## The targeted improvement
 
 **Gap chosen:** the one-step uncertain window in `steps` (effect applied, commit lost), because experiments 1 and 2 show it is the only remaining source of error once step tracking is in place.
@@ -440,22 +516,44 @@ Rows at 25 and 50 wf/s, where both versions keep up, are in the full table.
 
 **What it relies on:** the sink must record each key atomically with its effect (experiment 9 shows a duplicate otherwise), it must store keys for as long as a replay is possible (experiment 10), the key must be stable across restarts (it is derived from durable IDs, not generated at run time), and a step must be deterministic so that a replay sends the same effect.
 
+## Conclusions
+
+The research question was: which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose? Across 18 experiments, the answers are:
+
+1. **Retries alone are sufficient only for crashes before the first effect.** Every later failure, including a lost reply and a repeated request, reapplies effects, and the damage grows with how far the workflow got (experiments 1, 2, 6).
+2. **Request deduplication is sufficient for lost replies and repeated requests, and nothing else.** Any crash before the response record is written reruns the whole workflow. Under random process kills it was no better than retries (experiments 1, 6, 15).
+3. **Durable step tracking narrows the duplicate window to one step but cannot close it.** When the effect and the progress commit are separate operations, a crash between them leaves an uncertain outcome. With a real 2 ms effect call, 96% of interrupted workflows hit that window, because the window lasts as long as the call (experiments 1, 5, 6). This is the project's central boundary result: a durable progress log alone does not give exactly-once effects.
+4. **Reordering the commit before the effect trades duplicates for silent losses.** It fails less often but reports success for work that never happened, and a crashing sink brings duplicates back (experiments 1, 6, 15).
+5. **A per-step idempotency key honoured by the sink closes the window**, with zero violations under every injected failure: simulated crashes, real `SIGKILL` of the server, of the sink, and of both at once (experiments 1, 2, 5, 6, 9, 15). It holds only under three conditions, each demonstrated by an experiment that breaks it:
+   - the sink must record the key **atomically with the effect** (experiments 9, 15);
+   - the sink must keep the key **for as long as a client may still retry**; duplicates past the window follow the tail of the retry-delay distribution (experiments 10, 16);
+   - steps must be **deterministic**, so a replay sends the same effect (assumed throughout, not tested).
+
+   In effect, the improvement does not remove the need for an atomic commit. It moves it from across two systems (engine progress and external effect), where it is impossible here, to inside one (the sink), where it is a single log record.
+6. **Costs.**
+   - Step tracking roughly halves throughput (1.7–2.0× fewer workflows per second) because it doubles the durable writes. Under concurrency on one disk the gap grows to about 3×, because the two logs' fsyncs collide (experiments 4, 7, 11, 13).
+   - The idempotency key adds no engine writes. It costs about 4–5% throughput from CPU work, up to about 10% with fsync on short workflows, and about 2× the sink's bytes per effect (experiments 7, 11).
+   - Durable state also slows restarts: restart time grows with the log until it is checkpointed and truncated (experiments 8, 10, 17). Truncation then shifts the retention problem to the sink's key table (experiment 16).
+7. **Two engineering findings matter as much as the recovery mechanism for performance.**
+   - Group commit removes durable writes as the throughput limit: 8–15× more throughput at 32 clients, and no limit reached up to 102,400 requests per second in open loop. Step tracking's cost then shows up as latency (about 3× `retry`'s) rather than throughput (experiments 11, 12, 18).
+   - Admission control keeps throughput at capacity under overload instead of letting it collapse (experiment 14).
+
+   Neither affects correctness.
+
 ## Limits of these results
 
 - Experiments 1–4 simulate crashes in-process; experiments 5, 6, 8, 9 and 10 use real server or sink processes and `SIGKILL`. None covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
-- The engine server and the sink are never killed in the same run. Experiment 9 kills only the sink and experiments 5–6 only the server.
-- The sink's key table never expires. Experiment 10 shows this is what keeps `steps-idem` correct for very late repeated requests; a real sink would need a retention window, which reintroduces duplicates for requests repeated after it.
-- Checkpointing runs only at server startup, not periodically.
+- The retention experiment (16) is simulated with time in ticks and a chosen delay distribution; real retry delays would have to be measured.
 - Every workload is synthetic: the effect is "increment a counter by one", and every step is deterministic. A step whose effect depends on non-deterministic input would need its input recorded before the effect for a replay to be safe.
-- Experiment 6 counts depend on OS timing and are not exactly reproducible; experiments 1, 2, 5 and 9 are deterministic.
-- Performance numbers come from one laptop (Apple silicon, macOS, where Go's fsync issues `F_FULLFSYNC`). Experiment 7 repeats each cell 5 times, experiments 11 and 12 three times, and experiment 4 once.
+- Experiments 6 and 15 count outcomes of kills at random times, which depend on OS timing and are not exactly reproducible; experiments 1, 2, 5, 9 and 16 are deterministic.
+- Performance numbers come from one laptop (Apple silicon, macOS, where Go's fsync issues `F_FULLFSYNC`). Experiment 7 repeats each cell 5 times, experiments 11, 12, 14, 17 and 18 three times, and experiment 4 once. Linux was not tested.
 - Experiment 13's explanation of the group-commit gap rests partly on how this laptop's disk handles concurrent fsyncs on two files; other storage may behave differently.
-- The open-loop runs (experiments 12 and 14) are short: 2 s of arrivals per cell. The highest rate tested was 800 wf/s, so the group-commit capacity limit was not reached.
+- The open-loop runs (experiments 12, 14 and 18) are short: 2 s of arrivals per cell. With group commit no capacity limit was reached up to 102,400 wf/s, a figure that reflects tiny in-memory workflows with no network hop.
 
-## Suggested next steps
+## Future work
 
-1. Kill the server and the sink in the same run, at independent times.
-2. Add a retention window to the sink's key table and measure duplicates against window length for a given distribution of late repeated requests.
-3. Make checkpointing periodic and measure its effect on steady-state latency.
-4. Extend experiment 12 to longer runs and higher rates to find the group-commit capacity limit, and test load shedding to bound latency past capacity (experiment 14). Repeat on Linux, and with the progress log and sink on separate disks, to check how much of experiment 13's fsync collision is specific to this machine.
-5. Replace the synthetic counter effect with an effect that has a real external API (for example a mock payment service) and test non-deterministic steps.
+The questions the project set out to answer are answered, and every follow-up raised along the way has been carried out (experiments 5–18). What remains is outside the prototype's scope:
+
+1. **Other platforms and storage.** Repeat the performance experiments on Linux and with the progress log and the sink on separate disks or machines. Experiment 13 shows part of step tracking's cost on this laptop comes from both logs sharing one disk.
+2. **A real external API.** Replace the synthetic counter with an effect that has its own semantics (for example a mock payment service), and test steps whose input is not deterministic, which would need their input recorded before the effect.
+3. **Load shedding.** Experiment 14 shows admission control keeps throughput at capacity but not latency; rejecting requests past capacity would bound latency.

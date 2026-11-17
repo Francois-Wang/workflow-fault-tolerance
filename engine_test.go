@@ -159,3 +159,74 @@ func TestCheckpoint(t *testing.T) {
 		t.Fatalf("truncation wrong: %v %v %v", st.Steps("a"), st.Steps("b"), st.Steps("c"))
 	}
 }
+
+// Periodic checkpoints under concurrent commits must not lose or reorder
+// committed state, and retention must keep exactly the most recent workflows.
+func TestPeriodicCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/p.wal"
+	st := openStore(path, false, 3, false, 0)
+	st.ckEvery = 7
+	st.wal.group = true
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for k := 0; k < 20; k++ {
+				id := fmt.Sprintf("g%d-%d", g, k)
+				for i := 0; i < 3; i++ {
+					st.CommitStep(id, i, i+1)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if st.ckCount == 0 {
+		t.Fatal("no checkpoint taken")
+	}
+	re := openStore(path, false, 3, false, 0)
+	for g := 0; g < 8; g++ {
+		for k := 0; k < 20; k++ {
+			if sv := re.Steps(fmt.Sprintf("g%d-%d", g, k)); len(sv) != 3 || sv[2] != 3 {
+				t.Fatalf("workflow g%d-%d lost after checkpoints: %v", g, k, sv)
+			}
+		}
+	}
+	// retention: keep only the last 5 completed
+	st2 := openStore(path, false, 3, true, 5)
+	kept := 0
+	for g := 0; g < 8; g++ {
+		for k := 0; k < 20; k++ {
+			if len(st2.Steps(fmt.Sprintf("g%d-%d", g, k))) == 3 {
+				kept++
+			}
+		}
+	}
+	if kept != 5 {
+		t.Fatalf("retention kept %d workflows, want 5", kept)
+	}
+}
+
+// An expired key no longer suppresses a replayed effect.
+func TestKeyExpiry(t *testing.T) {
+	s := newSystem(StepsIdem, 3, "", false, 0, false)
+	var clock int64
+	s.sink.clock, s.sink.keyAt, s.sink.keyTTL = &clock, map[string]int64{}, 10
+	if _, err := s.Handle("a", &Fault{point: "after_effect", step: 1}); err == nil {
+		t.Fatal("expected crash")
+	}
+	clock = 5 // retry within the window: suppressed
+	s.Handle("a", nil)
+	if s.sink.applied["a/1"] != 1 {
+		t.Fatalf("within window: applied %d times", s.sink.applied["a/1"])
+	}
+	if _, err := s.Handle("b", &Fault{point: "after_effect", step: 1}); err == nil {
+		t.Fatal("expected crash")
+	}
+	clock = 100 // retry after the window: duplicate
+	s.Handle("b", nil)
+	if s.sink.applied["b/1"] != 2 {
+		t.Fatalf("after window: applied %d times, want 2", s.sink.applied["b/1"])
+	}
+}

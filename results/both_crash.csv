@@ -1,0 +1,31 @@
+variant,seed,workflows,server_kills,sink_kills,duplicate_effects,missing_effects,incorrect_responses,unrecovered,wf_with_violation
+"retry",1,480,44,43,1197,0,284,0,284
+"retry",2,480,76,78,1473,0,310,0,310
+"retry",3,480,41,41,822,0,213,0,213
+"retry",4,480,54,54,1378,0,349,0,349
+"retry",5,480,42,41,1249,0,272,0,272
+"dedup",1,480,43,41,1060,0,253,0,253
+"dedup",2,480,41,39,1052,0,264,0,264
+"dedup",3,480,33,33,685,0,238,0,238
+"dedup",4,480,42,42,952,0,235,0,235
+"dedup",5,480,42,41,1124,0,261,0,261
+"steps",1,480,33,32,220,0,208,0,208
+"steps",2,480,34,32,190,0,179,0,179
+"steps",3,480,28,30,167,0,167,0,167
+"steps",4,480,31,32,198,0,195,0,195
+"steps",5,480,36,32,201,0,193,0,193
+"steps-commit-first",1,480,30,28,1,55,56,0,56
+"steps-commit-first",2,480,32,29,0,57,57,0,57
+"steps-commit-first",3,480,26,28,2,41,43,0,43
+"steps-commit-first",4,480,28,30,3,42,45,0,45
+"steps-commit-first",5,480,32,29,1,16,17,0,17
+"steps-idem, key written with effect",1,480,35,33,0,0,0,0,0
+"steps-idem, key written with effect",2,480,38,36,0,0,0,0,0
+"steps-idem, key written with effect",3,480,30,31,0,0,0,0,0
+"steps-idem, key written with effect",4,480,32,33,0,0,0,0,0
+"steps-idem, key written with effect",5,480,36,32,0,0,0,0,0
+"steps-idem, key written after effect",1,480,38,36,2,0,2,0,2
+"steps-idem, key written after effect",2,480,32,30,0,0,0,0,0
+"steps-idem, key written after effect",3,480,31,32,2,0,2,0,2
+"steps-idem, key written after effect",4,480,34,35,2,0,2,0,2
+"steps-idem, key written after effect",5,480,36,33,1,0,1,0,1

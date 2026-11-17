@@ -29,6 +29,7 @@ type diskSink struct {
 	keys    map[string]int
 	armPt   string // one-shot fault, lost on restart
 	armStep int
+	latency time.Duration // simulated time to perform the effect, before it is applied
 }
 
 func (d *diskSink) hit(point string, step int) {
@@ -39,6 +40,9 @@ func (d *diskSink) hit(point string, step int) {
 }
 
 func (d *diskSink) apply(wf string, step int, key string) int {
+	if d.latency > 0 {
+		time.Sleep(d.latency)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.hit("sink_before_apply", step)
@@ -69,8 +73,9 @@ func sinkMain(args []string) {
 	dir := fs.String("dir", "", "")
 	idem := fs.Bool("idem", false, "")
 	atomic := fs.Bool("atomic", true, "")
+	latency := fs.Duration("latency", 0, "")
 	fs.Parse(args)
-	d := &diskSink{idem: *idem, atomic: *atomic, value: map[string]int{}, keys: map[string]int{}}
+	d := &diskSink{idem: *idem, atomic: *atomic, value: map[string]int{}, keys: map[string]int{}, latency: *latency}
 	path := *dir + "/sink.wal"
 	data, _ := os.ReadFile(path)
 	for _, line := range bytes.Split(data, []byte("\n")) {
@@ -126,6 +131,15 @@ type sinkSup struct {
 	done    chan struct{}
 }
 
+// kill sends SIGKILL to the current sink process from outside.
+func (s *sinkSup) kill() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.stopped {
+		s.cmd.Process.Kill()
+	}
+}
+
 func (s *sinkSup) stop() {
 	s.mu.Lock()
 	s.stopped = true
@@ -151,13 +165,17 @@ func waitSock(sock string) {
 
 // newProcExtSink builds a harness whose sink is a separate, restartable process.
 func newProcExtSink(strat Strategy, n int, idem, atomic bool) *Proc {
+	return newProcExtSinkLat(strat, n, idem, atomic, 0)
+}
+
+func newProcExtSinkLat(strat Strategy, n int, idem, atomic bool, latency time.Duration) *Proc {
 	dir, err := os.MkdirTemp("", "wf")
 	must(err)
 	p := &Proc{strat: strat, n: n, dir: dir, client: unixClient(dir+"/server.sock", false)}
 	exe, err := os.Executable()
 	must(err)
 	start := func() *exec.Cmd {
-		cmd := exec.Command(exe, "sink", "-dir", dir, fmt.Sprintf("-idem=%v", idem), fmt.Sprintf("-atomic=%v", atomic))
+		cmd := exec.Command(exe, "sink", "-dir", dir, fmt.Sprintf("-idem=%v", idem), fmt.Sprintf("-atomic=%v", atomic), "-latency", latency.String())
 		cmd.Stderr = os.Stderr
 		must(cmd.Start())
 		return cmd
