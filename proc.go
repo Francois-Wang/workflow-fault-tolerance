@@ -342,6 +342,10 @@ func realKill() {
 	must(err)
 	defer out.Close()
 	fmt.Fprintln(out, "strategy,kill_seed,workflows,kills,duplicate_effects,missing_effects,incorrect_responses,unrecovered,wf_with_violation,wf_interrupted,median_wf_recovery_us,p99_wf_recovery_us,median_restart_us")
+	brk, err := os.Create("results/real_kill_recovery.csv")
+	must(err)
+	defer brk.Close()
+	fmt.Fprintln(brk, "strategy,kill_seed,wf_interrupted,wf_interrupted_more_than_once,median_recovery_us_single_interruption,median_recovery_us_all,mean_extra_effect_attempts_per_interrupted_wf")
 	fmt.Printf("\nexternal SIGKILL at random times: %d clients, %d workflows of %d steps, 2 ms per effect, kill every 20-60 ms\n", clients, clients*perClient, n)
 	fmt.Println("| strategy | kill seed | kills | duplicate effects | missing effects | incorrect responses | unrecovered | workflows with any violation | workflows interrupted | median workflow recovery (ms) | p99 (ms) | median server restart (ms) |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, st := range strategies {
@@ -377,8 +381,8 @@ func realKill() {
 			wg.Wait()
 			close(stop)
 			kills := <-done
-			var d, m, ic, u, viol, intr int
-			var rec []time.Duration
+			var d, m, ic, u, viol, intr, multi, extra int
+			var rec, rec1 []time.Duration
 			for w := 0; w < clients; w++ {
 				for k, o := range outs[w] {
 					v := oracle(p.sink, fmt.Sprintf("c%d-wf%d", w, k), n, o)
@@ -392,14 +396,73 @@ func realKill() {
 					if o.Attempts > 1 {
 						intr++
 						rec = append(rec, o.Recovery)
+						extra += p.sink.attempts[fmt.Sprintf("c%d-wf%d", w, k)] - n
+						if o.Attempts == 2 {
+							rec1 = append(rec1, o.Recovery)
+						} else {
+							multi++
+						}
 					}
 				}
 			}
 			rs := append([]time.Duration(nil), p.restarts...)
 			p.stop()
 			row := fmt.Sprintf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f", st, seed, clients*perClient, kills, d, m, ic, u, viol, intr, pct(rec, 0.5), pct(rec, 0.99), pct(rs, 0.5))
+			fmt.Fprintf(brk, "%s,%d,%d,%d,%.0f,%.0f,%.2f\n", st, seed, intr, multi, pct(rec1, 0.5), pct(rec, 0.5), float64(extra)/float64(intr))
 			fmt.Fprintln(out, row)
 			fmt.Printf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %.1f | %.1f | %.1f |\n", st, seed, kills, d, m, ic, u, viol, intr, pct(rec, 0.5)/1000, pct(rec, 0.99)/1000, pct(rs, 0.5)/1000)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- experiment 8
+// Restart cost against progress-log size. The log is pre-filled with
+// synthetic records for already-completed workflows, in the store's own
+// format; the measurement is process start to accepting connections.
+func realReplay() {
+	const n = 4
+	out, err := os.Create("results/restart_vs_log.csv")
+	must(err)
+	defer out.Close()
+	fmt.Fprintln(out, "strategy,preloaded_workflows,log_records,log_bytes,median_restart_us,min_restart_us,max_restart_us")
+	fmt.Println("\nserver restart time against progress-log size (median of 7 starts)")
+	fmt.Println("| strategy | completed workflows in log | log records | log size (KB) | median restart (ms) | min-max (ms) |\n|---|---|---|---|---|---|")
+	for _, st := range []Strategy{Retry, Dedup, Steps} {
+		for _, k := range []int{0, 1000, 10000, 100000, 300000} {
+			p := newProc(st, n, false, false, 0)
+			var b strings.Builder
+			recs := 0
+			for w := 0; w < k; w++ {
+				switch st {
+				case Dedup:
+					fmt.Fprintf(&b, "resp pre-%d %d\n", w, n)
+					recs++
+				case Steps:
+					for i := 0; i < n; i++ {
+						fmt.Fprintf(&b, "step pre-%d %d %d\n", w, i, i+1)
+						recs++
+					}
+				}
+			}
+			must(os.WriteFile(p.dir+"/progress.wal", []byte(b.String()), 0o644))
+			var ts []time.Duration
+			for r := 0; r < 7; r++ {
+				t0 := time.Now()
+				p.spawn()
+				ts = append(ts, time.Since(t0))
+				if r == 0 { // the restarted server must still work
+					o := runClient(p, nil, "new", nil, false, 3)
+					if v := oracle(p.sink, "new", n, o); v.Dup+v.Missing+v.Incorrect > 0 || !v.Recovered {
+						panic("server broken after replay")
+					}
+				}
+				p.ch.cmd.Process.Kill()
+				<-p.ch.dead
+			}
+			p.stop()
+			m := pct(ts, 0.5)
+			fmt.Fprintf(out, "%s,%d,%d,%d,%.0f,%d,%d\n", st, k, recs, b.Len(), m, ts[0].Microseconds(), ts[len(ts)-1].Microseconds())
+			fmt.Printf("| %s | %d | %d | %.0f | %.1f | %.1f-%.1f |\n", st, k, recs, float64(b.Len())/1024, m/1000, float64(ts[0].Microseconds())/1000, float64(ts[len(ts)-1].Microseconds())/1000)
 		}
 	}
 }

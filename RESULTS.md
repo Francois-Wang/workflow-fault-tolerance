@@ -1,6 +1,6 @@
 # Results: which recovery mechanism is sufficient for which failure?
 
-All numbers below were produced on 2026-11-16 (Go 1.26.2, Apple silicon Mac, 11 cores) by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5–6, real server process killed with `SIGKILL`) and `go run . perfrep` (experiment 7). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2 and 5 are deterministic; experiment 6 and all timing numbers depend on the machine and the run.
+All numbers below were produced on 2026-11-16 (Go 1.26.2, Apple silicon Mac, 11 cores) by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6 and 8, real server process killed with `SIGKILL`) and `go run . perfrep` (experiment 7). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2 and 5 are deterministic; experiment 6 and all timing numbers depend on the machine and the run.
 
 ## Summary
 
@@ -154,21 +154,51 @@ The server runs as a separate OS process with its progress log on disk (fsync on
 
 | strategy | kills (3 seeds) | workflows interrupted | duplicate effects | missing effects | workflows with any violation | unrecovered |
 |---|---|---|---|---|---|---|
-| retry | 38 / 38 / 29 | 265 / 259 / 224 | 1013 / 1125 / 769 | 0 | 244 / 254 / 224 | 0 |
-| dedup | 41 / 43 / 36 | 275 / 278 / 245 | 1182 / 1390 / 999 | 0 | 270 / 276 / 236 | 0 |
-| steps | 45 / 43 / 40 | 298 / 301 / 280 | 342 / 337 / 289 | 0 | 282 / 297 / 265 | 0 |
-| steps-commit-first | 43 / 41 / 36 | 293 / 299 / 277 | 0 | 10 / 15 / 10 | 10 / 15 / 10 | 0 |
-| steps-idem | 43 / 43 / 39 | 289 / 290 / 279 | 0 | 0 | 0 | 0 |
+| retry | 34 / 37 / 29 | 254 / 264 / 218 | 712 / 1036 / 609 | 0 | 221 / 240 / 204 | 0 |
+| dedup | 39 / 41 / 31 | 272 / 272 / 232 | 929 / 1207 / 774 | 0 | 250 / 261 / 224 | 0 |
+| steps | 30 / 31 / 26 | 232 / 238 / 200 | 221 / 243 / 199 | 0 | 220 / 236 / 191 | 0 |
+| steps-commit-first | 28 / 29 / 24 | 224 / 229 / 188 | 0 | 3 / 4 / 3 | 3 / 4 / 3 | 0 |
+| steps-idem | 30 / 31 / 26 | 238 / 226 / 200 | 0 | 0 | 0 | 0 |
 
 What this adds to the earlier experiments:
 
-- **`steps-idem` stays correct** under asynchronous kills with many in-flight workflows: 0 violations in 1,440 workflows, 858 of them interrupted.
-- **With a slow effect, nearly every interruption of `steps` produces a duplicate** (282 of 298 interrupted workflows in seed 1). A kill usually arrives while the server is waiting for the sink, the sink still applies the effect, and the commit never happens. The uncertain window is as long as the effect call, not a few instructions.
-- **`steps-commit-first` loses far fewer effects than `steps` duplicates** (10–15 workflows versus 265–297). Its bad window is only the gap between the commit and the request leaving for the sink; once the request is sent, the sink applies it even though the server has died. So the two orderings are not symmetric in practice: at-most-once fails rarely but silently, at-least-once fails often but visibly.
+- **`steps-idem` stays correct** under asynchronous kills with many in-flight workflows: 0 violations in 1,440 workflows, 664 of them interrupted.
+- **With a slow effect, nearly every interruption of `steps` produces a duplicate** (220 of 232 interrupted workflows in seed 1). A kill usually arrives while the server is waiting for the sink, the sink still applies the effect, and the commit never happens. The uncertain window is as long as the effect call, not a few instructions.
+- **`steps-commit-first` loses far fewer effects than `steps` duplicates** (3–4 workflows versus 191–236). Its bad window is only the gap between the commit and the request leaving for the sink; once the request is sent, the sink applies it even though the server has died. So the two orderings are not symmetric in practice: at-most-once fails rarely but silently, at-least-once fails often but visibly.
 - `dedup` is no better than `retry` here; almost no kill lands after the response record is written.
-- **Timing:** the server restart (kill to accepting connections again, including log replay) had a median of 7.0–8.2 ms for `retry` and `dedup` and 9.4–11.2 ms for the three step-tracking strategies, whose logs are longer. After the server was back, interrupted workflows took a median of 11–15 ms to complete in every strategy. This run does not show the clear recovery-time advantage for step tracking seen in experiment 3, and I have not investigated why.
+
+**Recovery under real kills.** Source: [results/real_kill_recovery.csv](results/real_kill_recovery.csv). Recovery time is measured from the moment the restarted server is accepting requests to the completed reply, for workflows interrupted exactly once. The server restart itself (kill to accepting connections) had a median of 6.5–8.4 ms for every strategy.
+
+| strategy | median recovery after restart, 3 seeds (ms) | extra effect attempts per interrupted workflow |
+|---|---|---|
+| retry | 14.7 / 14.7 / 14.7 | 2.8 / 3.9 / 2.8 |
+| dedup | 14.9 / 14.9 / 15.0 | 3.4 / 4.4 / 3.3 |
+| steps | 5.8 / 7.7 / 7.7 | 0.95 / 1.02 / 0.99 |
+| steps-commit-first | 5.3 / 5.6 / 5.3 | 0 |
+| steps-idem | 7.6 / 9.9 / 8.0 | 0.92 / 1.04 / 1.03 |
+
+Step tracking recovers in roughly half the time of `retry` and `dedup` (5–10 ms versus about 15 ms for a 6-step, 12 ms workflow) and redoes about one effect per interrupted workflow instead of three to four. This agrees with experiment 3.
+
+An earlier run of this experiment showed no recovery-time difference between strategies (all medians 11–15 ms). That run had two problems: another benchmark was running on the machine at the same time, and the server's log replay had a bug that made it quadratic in log size (found and fixed in experiment 8). The numbers above are from a rerun with the bug fixed and nothing else running. I did not isolate which of the two caused the earlier result.
 
 The kill schedule is seeded, but where each kill lands depends on OS timing, so these counts are not exactly reproducible the way experiments 1, 2 and 5 are.
+
+## Experiment 8: restart time against progress-log size
+
+The progress log is pre-filled with synthetic records for already-completed 4-step workflows, in the store's own format. The measurement is from starting the server process to it accepting connections, median of 7 starts; after the first start one new workflow is run to check the server still works. Source: [results/restart_vs_log.csv](results/restart_vs_log.csv).
+
+| completed workflows in the log | retry | dedup | steps |
+|---|---|---|---|
+| 0 | 3.9 ms | 2.7 ms | 2.9 ms |
+| 1,000 | 3.1 ms | 2.8 ms (15 KB) | 3.2 ms (66 KB) |
+| 10,000 | 2.8 ms | 3.8 ms (155 KB) | 7.4 ms (0.7 MB) |
+| 100,000 | 3.0 ms | 13.8 ms (1.6 MB) | 48.4 ms (7.4 MB) |
+| 300,000 | 2.5 ms | 43.4 ms (5.2 MB) | 156.1 ms (23 MB) |
+
+- `retry` has nothing to replay, so its restart is a flat ~3 ms (process start).
+- `dedup` and `steps` restart time grows linearly with the log: about 0.14 ms per 1,000 workflows for `dedup` and 0.5 ms per 1,000 for `steps`, which writes `n` records per workflow instead of one.
+- **Durable state that is never truncated makes recovery slower over time.** The prototype has no checkpointing or log truncation, so this cost is unbounded. It is a second recovery cost of step tracking that the per-workflow measurements do not show.
+- This experiment exposed a bug in my first replay code, which re-copied the remaining log for every record and so took 5.5 s for 100,000 records. It is fixed; the numbers above are after the fix.
 
 ## Experiment 7: repeated performance runs
 
@@ -215,7 +245,7 @@ Five repetitions is still a small sample; the ranges above are min–max, not co
 
 ## Limits of these results
 
-- Experiments 1–4 simulate crashes in-process; experiments 5 and 6 use a real server process and `SIGKILL`. Neither covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
+- Experiments 1–4 simulate crashes in-process; experiments 5, 6 and 8 use a real server process and `SIGKILL`. Neither covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
 - In the real-process runs the sink lives in the harness process, which is never killed.
 - The sink and the progress store never fail. A sink that crashes between applying an effect and recording the key would reopen the window; the model assumes the sink does those two things atomically.
 - Whole-process restarts with many in-flight workflows are covered only by experiment 6 (8 clients, one workload shape).
@@ -225,8 +255,8 @@ Five repetitions is still a small sample; the ranges above are min–max, not co
 ## Suggested next steps
 
 1. Add an open-loop load generator to sweep request rate.
-2. Measure restart time against progress-log size (log replay cost), and add checkpointing.
+2. Add checkpointing or log truncation to bound restart time (experiment 8).
 3. Add group commit to the progress store and re-measure the step-tracking overhead.
 4. Make the sink a separate process that can itself be killed.
 5. Measure sink key-table growth over time and a key-expiry policy.
-6. Find out why step tracking does not recover faster than retries in experiment 6.
+6. Repeat experiment 6 with more seeds and longer runs.

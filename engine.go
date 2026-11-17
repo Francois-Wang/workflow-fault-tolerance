@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -184,7 +185,7 @@ func openStore(path string, fsync bool) *Store {
 	}
 	good := 0
 	for good < len(data) {
-		nl := strings.IndexByte(string(data[good:]), '\n')
+		nl := bytes.IndexByte(data[good:], '\n')
 		if nl < 0 {
 			break
 		}

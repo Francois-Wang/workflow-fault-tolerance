@@ -1,0 +1,16 @@
+strategy,kill_seed,wf_interrupted,wf_interrupted_more_than_once,median_recovery_us_single_interruption,median_recovery_us_all,mean_extra_effect_attempts_per_interrupted_wf
+retry,1,254,9,14696,14700,2.80
+retry,2,264,32,14663,14714,3.92
+retry,3,218,8,14747,14769,2.79
+dedup,1,272,37,14917,14965,3.42
+dedup,2,272,46,14946,15031,4.44
+dedup,3,232,16,14971,15001,3.34
+steps,1,232,3,5818,5960,0.95
+steps,2,238,10,7702,7732,1.02
+steps,3,200,8,7690,7731,0.99
+steps-commit-first,1,224,0,5284,5284,-0.01
+steps-commit-first,2,229,3,5567,5684,-0.02
+steps-commit-first,3,188,4,5302,5978,-0.02
+steps-idem,1,238,2,7570,7574,0.92
+steps-idem,2,226,22,9920,10116,1.04
+steps-idem,3,200,8,8021,8098,1.03

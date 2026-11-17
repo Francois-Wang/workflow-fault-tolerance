@@ -245,4 +245,7 @@ func main() {
 	if which == "real" || which == "realkill" {
 		realKill()
 	}
+	if which == "real" || which == "realreplay" {
+		realReplay()
+	}
 }

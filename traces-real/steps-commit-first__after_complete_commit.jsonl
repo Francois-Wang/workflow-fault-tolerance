@@ -5,8 +5,8 @@
 {"seq":5,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #1 for this step); resource value=2"}
 {"seq":6,"kind":"commit","wf":"wf-1","step":2,"detail":"step recorded BEFORE its effect"}
 {"seq":7,"kind":"effect","wf":"wf-1","step":2,"detail":"applied (time #1 for this step); resource value=3"}
-{"seq":8,"kind":"crash","wf":"wf-1","step":-1,"detail":"after_complete_commit: server pid 5856 sends itself SIGKILL"}
-{"seq":9,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 5856 exited (signal: killed); new server pid 5857 started and replayed the on-disk progress log"}
+{"seq":8,"kind":"crash","wf":"wf-1","step":-1,"detail":"after_complete_commit: server pid 8212 sends itself SIGKILL"}
+{"seq":9,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8212 exited (signal: killed); new server pid 8213 started and replayed the on-disk progress log"}
 {"seq":10,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":11,"kind":"resume","wf":"wf-1","step":3,"detail":"progress store says steps 0..2 are done"}
 {"seq":12,"kind":"reply","wf":"wf-1","step":-1,"detail":"completed value=3"}

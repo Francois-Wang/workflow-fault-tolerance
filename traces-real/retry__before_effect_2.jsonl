@@ -1,8 +1,8 @@
 {"seq":1,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 1"}
 {"seq":2,"kind":"effect","wf":"wf-1","step":0,"detail":"applied (time #1 for this step); resource value=1"}
 {"seq":3,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #1 for this step); resource value=2"}
-{"seq":4,"kind":"crash","wf":"wf-1","step":2,"detail":"before_effect: server pid 5798 sends itself SIGKILL"}
-{"seq":5,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 5798 exited (signal: killed); new server pid 5799 started and replayed the on-disk progress log"}
+{"seq":4,"kind":"crash","wf":"wf-1","step":2,"detail":"before_effect: server pid 8154 sends itself SIGKILL"}
+{"seq":5,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8154 exited (signal: killed); new server pid 8155 started and replayed the on-disk progress log"}
 {"seq":6,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":7,"kind":"effect","wf":"wf-1","step":0,"detail":"applied (time #2 for this step); resource value=3"}
 {"seq":8,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #2 for this step); resource value=4"}

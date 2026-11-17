@@ -1,7 +1,7 @@
 {"seq":1,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 1"}
 {"seq":2,"kind":"effect","wf":"wf-1","step":0,"detail":"applied (time #1 for this step); resource value=1"}
-{"seq":3,"kind":"crash","wf":"wf-1","step":0,"detail":"after_effect: server pid 5729 sends itself SIGKILL"}
-{"seq":4,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 5729 exited (signal: killed); new server pid 5730 started and replayed the on-disk progress log"}
+{"seq":3,"kind":"crash","wf":"wf-1","step":0,"detail":"after_effect: server pid 8084 sends itself SIGKILL"}
+{"seq":4,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8084 exited (signal: killed); new server pid 8085 started and replayed the on-disk progress log"}
 {"seq":5,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":6,"kind":"effect_suppressed","wf":"wf-1","step":0,"detail":"idempotency key wf-1/0 already applied; returning recorded result 1"}
 {"seq":7,"kind":"commit","wf":"wf-1","step":0,"detail":"step recorded after its effect"}
