@@ -1,0 +1,408 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// ---------------------------------------------------------------- strategies
+
+type Strategy string
+
+const (
+	Retry       Strategy = "retry"              // no durable state; client retries re-run everything
+	Dedup       Strategy = "dedup"              // durable requestID -> completed response
+	Steps       Strategy = "steps"              // effect, then durable per-step commit (at-least-once)
+	CommitFirst Strategy = "steps-commit-first" // durable per-step commit, then effect (at-most-once)
+	StepsIdem   Strategy = "steps-idem"         // Steps + per-step idempotency key honoured by the sink
+)
+
+var strategies = []Strategy{Retry, Dedup, Steps, CommitFirst, StepsIdem}
+
+func (s Strategy) tracksSteps() bool { return s == Steps || s == CommitFirst || s == StepsIdem }
+
+// ---------------------------------------------------------------- trace
+
+type Event struct {
+	Seq    int    `json:"seq"`
+	Kind   string `json:"kind"`
+	WF     string `json:"wf"`
+	Step   int    `json:"step"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type Trace struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (t *Trace) add(kind, wf string, step int, detail string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.events = append(t.events, Event{len(t.events) + 1, kind, wf, step, detail})
+	t.mu.Unlock()
+}
+
+func (t *Trace) save(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, e := range t.events {
+		if err := enc.Encode(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- durable log
+
+// WAL is an append-only log. It counts durable writes and bytes. If f is nil
+// the log is "durable" only in the simulated sense (it survives simulated
+// crashes because it lives outside the executor), which is enough for the
+// correctness experiments. The performance experiments use a real file.
+type WAL struct {
+	f      *os.File
+	fsync  bool
+	writes int64
+	bytes  int64
+}
+
+func newWAL(path string, fsync bool) *WAL {
+	w := &WAL{fsync: fsync}
+	if path != "" {
+		f, err := os.Create(path)
+		if err != nil {
+			panic(err)
+		}
+		w.f = f
+	}
+	return w
+}
+
+// append must be called with the owner's lock held.
+func (w *WAL) append(rec string) {
+	w.writes++
+	w.bytes += int64(len(rec)) + 1
+	if w.f != nil {
+		w.f.WriteString(rec + "\n")
+		if w.fsync {
+			w.f.Sync()
+		}
+	}
+}
+
+// ---------------------------------------------------------------- effect sink
+
+// Sink is the external system. It is deliberately separate from the progress
+// store: an effect and a progress commit are two operations and are never
+// atomic with each other. Every effect is "increment resource <wf> by one",
+// which is not naturally idempotent. The sink logs every attempt; the oracle
+// reads only the sink.
+type Sink struct {
+	mu         sync.Mutex
+	idempotent bool           // honour idempotency keys?
+	value      map[string]int // resource state per workflow
+	applied    map[string]int // "wf/step" -> times actually applied (ground truth)
+	attempts   map[string]int // wf -> attempts, including ones suppressed by a key
+	keys       map[string]int // idempotency key -> recorded result
+	wal        *WAL
+	latency    time.Duration
+}
+
+func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
+	if s.latency > 0 {
+		time.Sleep(s.latency)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts[wf]++
+	if s.idempotent && key != "" {
+		if v, ok := s.keys[key]; ok {
+			tr.add("effect_suppressed", wf, step, "idempotency key "+key+" already applied; returning recorded result "+strconv.Itoa(v))
+			return v
+		}
+	}
+	s.value[wf]++
+	v := s.value[wf]
+	sk := wf + "/" + strconv.Itoa(step)
+	s.applied[sk]++
+	rec := sk + "=" + strconv.Itoa(v)
+	if s.idempotent && key != "" {
+		// The sink records the key in the same atomic operation as the effect.
+		s.keys[key] = v
+		rec += " key=" + key
+	}
+	s.wal.append(rec)
+	tr.add("effect", wf, step, fmt.Sprintf("applied (time #%d for this step); resource value=%d", s.applied[sk], v))
+	return v
+}
+
+// ---------------------------------------------------------------- progress store
+
+type Response struct {
+	Completed bool
+	Value     int // final resource value the engine believes it produced
+}
+
+type Store struct {
+	mu        sync.Mutex
+	responses map[string]Response
+	steps     map[string][]int // wf -> result of each committed step
+	wal       *WAL
+}
+
+func (st *Store) GetResponse(id string) (Response, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	r, ok := st.responses[id]
+	return r, ok
+}
+
+func (st *Store) PutResponse(id string, r Response) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.responses[id] = r
+	st.wal.append("resp " + id + " " + strconv.Itoa(r.Value))
+}
+
+func (st *Store) Steps(id string) []int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return append([]int(nil), st.steps[id]...)
+}
+
+func (st *Store) CommitStep(id string, step, val int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.steps[id] = append(st.steps[id], val)
+	st.wal.append("step " + id + " " + strconv.Itoa(step) + " " + strconv.Itoa(val))
+}
+
+// ---------------------------------------------------------------- fault injection
+
+// Fault is the fault plan for one logical workflow. Deterministic mode fires
+// once at (point, step). Random mode crashes at each fault point with
+// probability p using a per-workflow seeded generator, so every execution is
+// replayable from (seed, workflow ID) regardless of goroutine interleaving.
+type Fault struct {
+	point string
+	step  int
+	fired bool
+
+	rng     *rand.Rand
+	p       float64
+	crashes int
+	max     int
+}
+
+func (f *Fault) Hit(point string, step int) bool {
+	if f == nil {
+		return false
+	}
+	if f.rng != nil {
+		if f.crashes < f.max && f.rng.Float64() < f.p {
+			f.crashes++
+			return true
+		}
+		return false
+	}
+	if !f.fired && f.point == point && f.step == step {
+		f.fired = true
+		return true
+	}
+	return false
+}
+
+type crashSig struct{ point string }
+
+var errCrash = errors.New("server crashed")
+var errLost = errors.New("reply lost")
+
+// ---------------------------------------------------------------- server / engine
+
+type Server struct {
+	strat Strategy
+	n     int // steps per workflow
+	store *Store
+	sink  *Sink
+	tr    *Trace
+}
+
+func newSystem(strat Strategy, n int, dir string, fsync bool, latency time.Duration, trace bool) *Server {
+	sp, kp := "", ""
+	if dir != "" {
+		sp, kp = dir+"/progress.wal", dir+"/sink.wal"
+	}
+	s := &Server{strat: strat, n: n,
+		store: &Store{responses: map[string]Response{}, steps: map[string][]int{}, wal: newWAL(sp, fsync)},
+		sink: &Sink{idempotent: strat == StepsIdem, value: map[string]int{}, applied: map[string]int{},
+			attempts: map[string]int{}, keys: map[string]int{}, wal: newWAL(kp, fsync), latency: latency},
+	}
+	if trace {
+		s.tr = &Trace{}
+	}
+	return s
+}
+
+func (s *Server) at(id string, f *Fault, point string, step int) {
+	if f.Hit(point, step) {
+		s.tr.add("crash", id, step, point)
+		panic(crashSig{point})
+	}
+}
+
+// Handle runs one request. A simulated crash unwinds the executor, discarding
+// all volatile state (the locals of run); only Store and Sink survive.
+func (s *Server) Handle(id string, f *Fault) (resp Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(crashSig); !ok {
+				panic(r)
+			}
+			s.tr.add("restart", id, -1, "volatile state lost; progress store and sink survive")
+			err = errCrash
+		}
+	}()
+	resp = s.run(id, f)
+	if f.Hit("reply_lost", -1) {
+		s.tr.add("reply_lost", id, -1, fmt.Sprintf("server finished (value=%d) but the reply was dropped", resp.Value))
+		return Response{}, errLost
+	}
+	s.tr.add("reply", id, -1, fmt.Sprintf("completed value=%d", resp.Value))
+	return resp, nil
+}
+
+func (s *Server) run(id string, f *Fault) Response {
+	start, val := 0, 0
+	switch {
+	case s.strat == Dedup:
+		if r, ok := s.store.GetResponse(id); ok {
+			s.tr.add("dedup_hit", id, -1, "returning recorded response")
+			return r
+		}
+	case s.strat.tracksSteps():
+		done := s.store.Steps(id)
+		start = len(done)
+		if start > 0 {
+			val = done[start-1]
+			s.tr.add("resume", id, start, fmt.Sprintf("progress store says steps 0..%d are done", start-1))
+		}
+	}
+	for i := start; i < s.n; i++ {
+		key := ""
+		if s.strat == StepsIdem {
+			key = id + "/" + strconv.Itoa(i)
+		}
+		if s.strat == CommitFirst {
+			s.at(id, f, "before_commit", i)
+			s.store.CommitStep(id, i, val+1)
+			s.tr.add("commit", id, i, "step recorded BEFORE its effect")
+			s.at(id, f, "after_commit", i)
+			s.at(id, f, "before_effect", i)
+			val = s.sink.Apply(id, i, key, s.tr)
+			s.at(id, f, "after_effect", i)
+			continue
+		}
+		s.at(id, f, "before_effect", i)
+		val = s.sink.Apply(id, i, key, s.tr)
+		s.at(id, f, "after_effect", i)
+		s.at(id, f, "before_commit", i)
+		if s.strat.tracksSteps() {
+			s.store.CommitStep(id, i, val)
+			s.tr.add("commit", id, i, "step recorded after its effect")
+		}
+		s.at(id, f, "after_commit", i)
+	}
+	resp := Response{Completed: true, Value: val}
+	s.at(id, f, "before_complete_commit", -1)
+	if s.strat == Dedup {
+		s.store.PutResponse(id, resp)
+		s.tr.add("commit", id, -1, "response recorded under request ID")
+	}
+	s.at(id, f, "after_complete_commit", -1)
+	return resp
+}
+
+// ---------------------------------------------------------------- client
+
+type Outcome struct {
+	Replies   []Response
+	Attempts  int
+	Recovered bool
+	Latency   time.Duration
+	Recovery  time.Duration // first failure -> completed reply
+}
+
+func runClient(s *Server, id string, f *Fault, dup bool, maxAttempts int) Outcome {
+	var o Outcome
+	t0 := time.Now()
+	var tFail time.Time
+	for o.Attempts < maxAttempts {
+		o.Attempts++
+		s.tr.add("request", id, -1, "attempt "+strconv.Itoa(o.Attempts))
+		r, err := s.Handle(id, f)
+		if err == nil {
+			o.Replies = append(o.Replies, r)
+			o.Recovered = true
+			break
+		}
+		if tFail.IsZero() {
+			tFail = time.Now()
+		}
+	}
+	o.Latency = time.Since(t0)
+	if o.Recovered && !tFail.IsZero() {
+		o.Recovery = time.Since(tFail)
+	}
+	if dup && o.Recovered {
+		s.tr.add("request", id, -1, "duplicate request with the same ID")
+		if r, err := s.Handle(id, nil); err == nil {
+			o.Replies = append(o.Replies, r)
+		}
+	}
+	return o
+}
+
+// ---------------------------------------------------------------- oracle
+
+// Verdict is computed from the sink's ground truth and the replies the client
+// actually received. It never reads the progress store.
+type Verdict struct {
+	Dup, Missing, Incorrect int
+	Recovered               bool
+}
+
+func oracle(sink *Sink, id string, n int, o Outcome) Verdict {
+	v := Verdict{Recovered: o.Recovered}
+	sink.mu.Lock()
+	for i := 0; i < n; i++ {
+		c := sink.applied[id+"/"+strconv.Itoa(i)]
+		if c == 0 {
+			v.Missing++
+		}
+		if c > 1 {
+			v.Dup += c - 1
+		}
+	}
+	sink.mu.Unlock()
+	for _, r := range o.Replies {
+		// A completed reply is incorrect if it reports a value other than the
+		// specified one, or claims completion while a required effect is missing.
+		if !r.Completed || r.Value != n || v.Missing > 0 {
+			v.Incorrect++
+		}
+	}
+	return v
+}

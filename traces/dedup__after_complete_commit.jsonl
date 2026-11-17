@@ -1,0 +1,11 @@
+{"seq":1,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 1"}
+{"seq":2,"kind":"effect","wf":"wf-1","step":0,"detail":"applied (time #1 for this step); resource value=1"}
+{"seq":3,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #1 for this step); resource value=2"}
+{"seq":4,"kind":"effect","wf":"wf-1","step":2,"detail":"applied (time #1 for this step); resource value=3"}
+{"seq":5,"kind":"commit","wf":"wf-1","step":-1,"detail":"response recorded under request ID"}
+{"seq":6,"kind":"crash","wf":"wf-1","step":-1,"detail":"after_complete_commit"}
+{"seq":7,"kind":"restart","wf":"wf-1","step":-1,"detail":"volatile state lost; progress store and sink survive"}
+{"seq":8,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
+{"seq":9,"kind":"dedup_hit","wf":"wf-1","step":-1,"detail":"returning recorded response"}
+{"seq":10,"kind":"reply","wf":"wf-1","step":-1,"detail":"completed value=3"}
+{"seq":11,"kind":"oracle","wf":"wf-1","step":-1,"detail":"duplicate=0 missing=0 incorrect_responses=0 recovered=true"}
