@@ -1,0 +1,55 @@
+variant,point,step,sink_processes_killed,duplicate_effects,missing_effects,incorrect_responses,recovered,client_attempts
+"retry",sink_before_apply,0,1,0,0,0,true,1
+"dedup",sink_before_apply,0,1,0,0,0,true,1
+"steps",sink_before_apply,0,1,0,0,0,true,1
+"steps-commit-first",sink_before_apply,0,1,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_before_apply,0,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_before_apply,0,1,0,0,0,true,1
+"retry",sink_before_apply,1,1,0,0,0,true,1
+"dedup",sink_before_apply,1,1,0,0,0,true,1
+"steps",sink_before_apply,1,1,0,0,0,true,1
+"steps-commit-first",sink_before_apply,1,1,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_before_apply,1,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_before_apply,1,1,0,0,0,true,1
+"retry",sink_before_apply,2,1,0,0,0,true,1
+"dedup",sink_before_apply,2,1,0,0,0,true,1
+"steps",sink_before_apply,2,1,0,0,0,true,1
+"steps-commit-first",sink_before_apply,2,1,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_before_apply,2,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_before_apply,2,1,0,0,0,true,1
+"retry",sink_between_effect_and_key,0,0,0,0,0,true,1
+"dedup",sink_between_effect_and_key,0,0,0,0,0,true,1
+"steps",sink_between_effect_and_key,0,0,0,0,0,true,1
+"steps-commit-first",sink_between_effect_and_key,0,0,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_between_effect_and_key,0,0,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_between_effect_and_key,0,1,1,0,1,true,1
+"retry",sink_between_effect_and_key,1,0,0,0,0,true,1
+"dedup",sink_between_effect_and_key,1,0,0,0,0,true,1
+"steps",sink_between_effect_and_key,1,0,0,0,0,true,1
+"steps-commit-first",sink_between_effect_and_key,1,0,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_between_effect_and_key,1,0,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_between_effect_and_key,1,1,1,0,1,true,1
+"retry",sink_between_effect_and_key,2,0,0,0,0,true,1
+"dedup",sink_between_effect_and_key,2,0,0,0,0,true,1
+"steps",sink_between_effect_and_key,2,0,0,0,0,true,1
+"steps-commit-first",sink_between_effect_and_key,2,0,0,0,0,true,1
+"steps-idem, sink records key with effect",sink_between_effect_and_key,2,0,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_between_effect_and_key,2,1,1,0,1,true,1
+"retry",sink_after_apply,0,1,1,0,1,true,1
+"dedup",sink_after_apply,0,1,1,0,1,true,1
+"steps",sink_after_apply,0,1,1,0,1,true,1
+"steps-commit-first",sink_after_apply,0,1,1,0,1,true,1
+"steps-idem, sink records key with effect",sink_after_apply,0,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_after_apply,0,1,0,0,0,true,1
+"retry",sink_after_apply,1,1,1,0,1,true,1
+"dedup",sink_after_apply,1,1,1,0,1,true,1
+"steps",sink_after_apply,1,1,1,0,1,true,1
+"steps-commit-first",sink_after_apply,1,1,1,0,1,true,1
+"steps-idem, sink records key with effect",sink_after_apply,1,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_after_apply,1,1,0,0,0,true,1
+"retry",sink_after_apply,2,1,1,0,1,true,1
+"dedup",sink_after_apply,2,1,1,0,1,true,1
+"steps",sink_after_apply,2,1,1,0,1,true,1
+"steps-commit-first",sink_after_apply,2,1,1,0,1,true,1
+"steps-idem, sink records key with effect",sink_after_apply,2,1,0,0,0,true,1
+"steps-idem, sink records key after effect",sink_after_apply,2,1,0,0,0,true,1

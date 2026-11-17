@@ -3,8 +3,8 @@
 {"seq":3,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #1 for this step); resource value=2"}
 {"seq":4,"kind":"effect","wf":"wf-1","step":2,"detail":"applied (time #1 for this step); resource value=3"}
 {"seq":5,"kind":"commit","wf":"wf-1","step":-1,"detail":"response recorded under request ID"}
-{"seq":6,"kind":"crash","wf":"wf-1","step":-1,"detail":"after_complete_commit: server pid 8208 sends itself SIGKILL"}
-{"seq":7,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8208 exited (signal: killed); new server pid 8209 started and replayed the on-disk progress log"}
+{"seq":6,"kind":"crash","wf":"wf-1","step":-1,"detail":"after_complete_commit: server pid 9332 sends itself SIGKILL"}
+{"seq":7,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 9332 exited (signal: killed); new server pid 9333 started and replayed the on-disk progress log"}
 {"seq":8,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":9,"kind":"dedup_hit","wf":"wf-1","step":-1,"detail":"returning recorded response"}
 {"seq":10,"kind":"reply","wf":"wf-1","step":-1,"detail":"completed value=3"}

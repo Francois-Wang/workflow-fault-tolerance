@@ -1,0 +1,7 @@
+strategy,request,duplicate_effects,missing_effects,incorrect_responses
+dedup,forgotten,3,0,1
+dedup,retained,0,0,0
+steps,forgotten,3,0,1
+steps,retained,0,0,0
+steps-idem,forgotten,0,0,0
+steps-idem,retained,0,0,0

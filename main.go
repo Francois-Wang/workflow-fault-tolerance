@@ -220,6 +220,10 @@ func main() {
 		serveMain(os.Args[2:]) // real server process, started by the harness
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "sink" {
+		sinkMain(os.Args[2:]) // real sink process, started by the harness
+		return
+	}
 	which := "all"
 	if len(os.Args) > 1 {
 		which = os.Args[1]
@@ -247,5 +251,17 @@ func main() {
 	}
 	if which == "real" || which == "realreplay" {
 		realReplay()
+	}
+	if which == "real" || which == "sinkcrash" {
+		sinkCrash()
+	}
+	if which == "real" || which == "checkpoint" {
+		checkpoint()
+	}
+	if which == "load" || which == "groupcommit" {
+		groupCommit()
+	}
+	if which == "load" || which == "openloop" {
+		openLoop()
 	}
 }

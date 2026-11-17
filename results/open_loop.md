@@ -1,0 +1,52 @@
+
+open loop: fsync on, 4 steps, Poisson arrivals for 2s then 1s for stragglers; 3 seeds per cell, values are median over seeds
+| strategy | group commit | offered wf/s | completed (min over seeds) | achieved wf/s | p50 ms | p99 ms | longest single fsync, ms (max over seeds) |
+|---|---|---|---|---|---|---|---|
+| retry | false | 25 | 100% | 19 | 10.6 | 18.6 | 8 |
+| retry | false | 50 | 100% | 34 | 10.7 | 28.6 | 11 |
+| retry | false | 100 | 100% | 64 | 48.7 | 270.2 | 10 |
+| retry | false | 200 | 39% | 74 | 138.6 | 1836.5 | 10 |
+| retry | false | 400 | 12% | 40 | 750.1 | 2669.8 | 10 |
+| retry | false | 800 | 3% | 18 | 1131.2 | 2843.3 | 10 |
+| dedup | false | 25 | 100% | 19 | 12.9 | 31.5 | 13 |
+| dedup | false | 50 | 100% | 34 | 21.4 | 70.2 | 16 |
+| dedup | false | 100 | 100% | 64 | 132.0 | 448.9 | 11 |
+| dedup | false | 200 | 31% | 52 | 727.0 | 2151.1 | 81 |
+| dedup | false | 400 | 8% | 26 | 1198.7 | 2666.3 | 22 |
+| dedup | false | 800 | 2% | 16 | 1068.9 | 2742.4 | 10 |
+| steps | false | 25 | 100% | 19 | 29.8 | 52.4 | 8 |
+| steps | false | 50 | 100% | 34 | 52.9 | 141.4 | 13 |
+| steps | false | 100 | 42% | 36 | 915.9 | 1852.8 | 13 |
+| steps | false | 200 | 11% | 17 | 1052.8 | 2634.1 | 46 |
+| steps | false | 400 | 3% | 8 | 1240.4 | 2605.6 | 18 |
+| steps | false | 800 | 0% | 2 | 1646.9 | 1999.6 | 26 |
+| steps-idem | false | 25 | 100% | 19 | 30.8 | 63.6 | 10 |
+| steps-idem | false | 50 | 100% | 34 | 79.9 | 227.7 | 14 |
+| steps-idem | false | 100 | 34% | 26 | 1135.7 | 2080.3 | 18 |
+| steps-idem | false | 200 | 6% | 13 | 1401.7 | 2722.3 | 94 |
+| steps-idem | false | 400 | 0% | 3 | 1798.7 | 2507.5 | 26 |
+| steps-idem | false | 800 | 0% | 1 | 1698.8 | 2398.6 | 13 |
+| retry | true | 25 | 100% | 19 | 9.8 | 13.6 | 12 |
+| retry | true | 50 | 100% | 34 | 10.9 | 27.3 | 20 |
+| retry | true | 100 | 100% | 64 | 12.8 | 24.6 | 10 |
+| retry | true | 200 | 100% | 134 | 16.5 | 27.0 | 13 |
+| retry | true | 400 | 100% | 276 | 21.5 | 25.9 | 8 |
+| retry | true | 800 | 100% | 543 | 21.8 | 27.6 | 10 |
+| dedup | true | 25 | 100% | 19 | 11.4 | 27.4 | 10 |
+| dedup | true | 50 | 100% | 34 | 15.3 | 29.3 | 13 |
+| dedup | true | 100 | 100% | 64 | 21.8 | 42.3 | 13 |
+| dedup | true | 200 | 100% | 134 | 35.3 | 54.1 | 12 |
+| dedup | true | 400 | 100% | 276 | 45.1 | 57.1 | 39 |
+| dedup | true | 800 | 100% | 543 | 46.1 | 57.2 | 12 |
+| steps | true | 25 | 100% | 19 | 29.2 | 56.0 | 8 |
+| steps | true | 50 | 100% | 34 | 42.4 | 58.6 | 10 |
+| steps | true | 100 | 100% | 64 | 55.5 | 75.8 | 13 |
+| steps | true | 200 | 100% | 134 | 65.4 | 75.6 | 12 |
+| steps | true | 400 | 100% | 276 | 66.4 | 77.7 | 13 |
+| steps | true | 800 | 100% | 543 | 68.3 | 76.2 | 13 |
+| steps-idem | true | 25 | 100% | 19 | 24.3 | 48.2 | 9 |
+| steps-idem | true | 50 | 100% | 34 | 47.6 | 71.2 | 11 |
+| steps-idem | true | 100 | 100% | 64 | 60.9 | 75.5 | 13 |
+| steps-idem | true | 200 | 100% | 134 | 63.3 | 76.8 | 13 |
+| steps-idem | true | 400 | 100% | 276 | 66.7 | 79.2 | 13 |
+| steps-idem | true | 800 | 100% | 543 | 66.5 | 82.4 | 13 |

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -79,7 +80,7 @@ func (t *Trace) save(path string) error {
 
 // ---------------------------------------------------------------- durable log
 
-// WAL is an append-only log. It counts durable writes and bytes. If f is nil
+// WAL is an append-only log. It counts durable writes, bytes and fsyncs. If f is nil
 // the log is "durable" only in the simulated sense (it survives simulated
 // crashes because it lives outside the executor), which is enough for the
 // correctness experiments. The performance experiments use a real file.
@@ -88,6 +89,35 @@ type WAL struct {
 	fsync  bool
 	writes int64
 	bytes  int64
+	fsyncs int64
+
+	mu sync.Mutex // default mode: one lock, one write, one fsync per record
+
+	// Group commit: concurrent writers add their records to a shared batch;
+	// one of them writes and fsyncs the whole batch, and every writer in the
+	// batch returns only after that fsync.
+	group    bool
+	gmu      sync.Mutex
+	gcond    *sync.Cond
+	pending  []byte
+	gen      int64 // id of the batch currently accepting records
+	flushed  int64 // highest batch id that is durable
+	flushing bool
+
+	closed  atomic.Bool  // set by a benchmark to let queued writers drain without I/O
+	maxSync atomic.Int64 // longest single fsync, nanoseconds
+}
+
+func (w *WAL) sync() {
+	t0 := time.Now()
+	w.f.Sync()
+	d := int64(time.Since(t0))
+	for {
+		m := w.maxSync.Load()
+		if d <= m || w.maxSync.CompareAndSwap(m, d) {
+			return
+		}
+	}
 }
 
 func newWAL(path string, fsync bool) *WAL {
@@ -102,16 +132,60 @@ func newWAL(path string, fsync bool) *WAL {
 	return w
 }
 
-// append must be called with the owner's lock held.
-func (w *WAL) append(rec string) {
+// commit makes rec durable before returning. Callers must not hold a lock
+// that other writers need, or group commit cannot batch.
+func (w *WAL) commit(rec string) {
+	if w.group {
+		w.commitGroup(rec)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.writes++
 	w.bytes += int64(len(rec)) + 1
-	if w.f != nil {
+	if w.f != nil && !w.closed.Load() {
 		w.f.WriteString(rec + "\n")
 		if w.fsync {
-			w.f.Sync()
+			w.sync()
+			w.fsyncs++
 		}
 	}
+}
+
+func (w *WAL) commitGroup(rec string) {
+	w.gmu.Lock()
+	if w.gcond == nil {
+		w.gcond = sync.NewCond(&w.gmu)
+		w.gen = 1
+	}
+	w.writes++
+	w.bytes += int64(len(rec)) + 1
+	w.pending = append(append(w.pending, rec...), '\n')
+	my := w.gen
+	for w.flushed < my {
+		if w.flushing {
+			w.gcond.Wait()
+			continue
+		}
+		// become the leader for the open batch
+		w.flushing = true
+		buf, b := w.pending, w.gen
+		w.pending = nil
+		w.gen++
+		w.gmu.Unlock()
+		if w.f != nil && !w.closed.Load() {
+			w.f.Write(buf)
+			if w.fsync {
+				w.sync()
+			}
+		}
+		w.gmu.Lock()
+		w.fsyncs++
+		w.flushed = b
+		w.flushing = false
+		w.gcond.Broadcast()
+	}
+	w.gmu.Unlock()
 }
 
 // ---------------------------------------------------------------- effect sink
@@ -137,11 +211,11 @@ func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
 		time.Sleep(s.latency)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.attempts[wf]++
 	if s.idempotent && key != "" {
 		if v, ok := s.keys[key]; ok {
 			tr.add("effect_suppressed", wf, step, "idempotency key "+key+" already applied; returning recorded result "+strconv.Itoa(v))
+			s.mu.Unlock()
 			return v
 		}
 	}
@@ -155,8 +229,9 @@ func (s *Sink) Apply(wf string, step int, key string, tr *Trace) int {
 		s.keys[key] = v
 		rec += " key=" + key
 	}
-	s.wal.append(rec)
 	tr.add("effect", wf, step, fmt.Sprintf("applied (time #%d for this step); resource value=%d", s.applied[sk], v))
+	s.mu.Unlock()
+	s.wal.commit(rec) // the sink acknowledges only after its own record is durable
 	return v
 }
 
@@ -177,12 +252,20 @@ type Store struct {
 // openStore opens (or creates) an on-disk progress log and rebuilds the
 // in-memory tables by replaying it. A torn final record (no newline) is
 // discarded and truncated away.
-func openStore(path string, fsync bool) *Store {
+//
+// With compact set, startup also writes a checkpoint: the log is replaced
+// (write to a temp file, fsync, atomic rename) by one record per completed
+// workflow plus the step records of workflows still in progress. With
+// retain > 0 the checkpoint keeps only the retain most recently completed
+// workflows and forgets the rest, which bounds the log but means a late
+// repeated request for a forgotten workflow looks new.
+func openStore(path string, fsync bool, n int, compact bool, retain int) *Store {
 	st := &Store{responses: map[string]Response{}, steps: map[string][]int{}, wal: &WAL{fsync: fsync}}
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		panic(err)
 	}
+	var order []string // workflows in order of completion
 	good := 0
 	for good < len(data) {
 		nl := bytes.IndexByte(data[good:], '\n')
@@ -195,10 +278,62 @@ func openStore(path string, fsync bool) *Store {
 		case len(f) == 3 && f[0] == "resp":
 			v, _ := strconv.Atoi(f[2])
 			st.responses[f[1]] = Response{Completed: true, Value: v}
+			order = append(order, f[1])
 		case len(f) == 4 && f[0] == "step":
 			v, _ := strconv.Atoi(f[3])
 			st.steps[f[1]] = append(st.steps[f[1]], v)
+			if len(st.steps[f[1]]) == n {
+				order = append(order, f[1])
+			}
+		case len(f) == 3 && f[0] == "done": // checkpoint record: all n steps finished, last result v
+			v, _ := strconv.Atoi(f[2])
+			done := make([]int, n)
+			done[n-1] = v
+			st.steps[f[1]] = done
+			order = append(order, f[1])
 		}
+	}
+	if compact {
+		if retain > 0 && len(order) > retain {
+			for _, id := range order[:len(order)-retain] {
+				delete(st.responses, id)
+				delete(st.steps, id)
+			}
+			order = order[len(order)-retain:]
+		}
+		var b bytes.Buffer
+		seen := map[string]bool{}
+		for _, id := range order {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if r, ok := st.responses[id]; ok {
+				fmt.Fprintf(&b, "resp %s %d\n", id, r.Value)
+			} else if sv := st.steps[id]; len(sv) == n {
+				fmt.Fprintf(&b, "done %s %d\n", id, sv[n-1])
+			}
+		}
+		for id, sv := range st.steps {
+			if len(sv) < n {
+				for i, v := range sv {
+					fmt.Fprintf(&b, "step %s %d %d\n", id, i, v)
+				}
+			}
+		}
+		tmp, err := os.Create(path + ".tmp")
+		if err != nil {
+			panic(err)
+		}
+		tmp.Write(b.Bytes())
+		if fsync {
+			tmp.Sync()
+		}
+		tmp.Close()
+		if err := os.Rename(path+".tmp", path); err != nil {
+			panic(err)
+		}
+		good = b.Len()
 	}
 	fh, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -223,9 +358,9 @@ func (st *Store) GetResponse(id string) (Response, bool) {
 
 func (st *Store) PutResponse(id string, r Response) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.responses[id] = r
-	st.wal.append("resp " + id + " " + strconv.Itoa(r.Value))
+	st.mu.Unlock()
+	st.wal.commit("resp " + id + " " + strconv.Itoa(r.Value))
 }
 
 func (st *Store) Steps(id string) []int {
@@ -236,9 +371,9 @@ func (st *Store) Steps(id string) []int {
 
 func (st *Store) CommitStep(id string, step, val int) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.steps[id] = append(st.steps[id], val)
-	st.wal.append("step " + id + " " + strconv.Itoa(step) + " " + strconv.Itoa(val))
+	st.mu.Unlock()
+	st.wal.commit("step " + id + " " + strconv.Itoa(step) + " " + strconv.Itoa(val))
 }
 
 // ---------------------------------------------------------------- fault injection

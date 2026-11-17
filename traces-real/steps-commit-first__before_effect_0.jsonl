@@ -1,7 +1,7 @@
 {"seq":1,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 1"}
 {"seq":2,"kind":"commit","wf":"wf-1","step":0,"detail":"step recorded BEFORE its effect"}
-{"seq":3,"kind":"crash","wf":"wf-1","step":0,"detail":"before_effect: server pid 8072 sends itself SIGKILL"}
-{"seq":4,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8072 exited (signal: killed); new server pid 8073 started and replayed the on-disk progress log"}
+{"seq":3,"kind":"crash","wf":"wf-1","step":0,"detail":"before_effect: server pid 9175 sends itself SIGKILL"}
+{"seq":4,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 9175 exited (signal: killed); new server pid 9176 started and replayed the on-disk progress log"}
 {"seq":5,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":6,"kind":"resume","wf":"wf-1","step":1,"detail":"progress store says steps 0..0 are done"}
 {"seq":7,"kind":"commit","wf":"wf-1","step":1,"detail":"step recorded BEFORE its effect"}

@@ -1,8 +1,8 @@
 {"seq":1,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 1"}
 {"seq":2,"kind":"effect","wf":"wf-1","step":0,"detail":"applied (time #1 for this step); resource value=1"}
 {"seq":3,"kind":"commit","wf":"wf-1","step":0,"detail":"step recorded after its effect"}
-{"seq":4,"kind":"crash","wf":"wf-1","step":1,"detail":"before_effect: server pid 8118 sends itself SIGKILL"}
-{"seq":5,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 8118 exited (signal: killed); new server pid 8119 started and replayed the on-disk progress log"}
+{"seq":4,"kind":"crash","wf":"wf-1","step":1,"detail":"before_effect: server pid 9217 sends itself SIGKILL"}
+{"seq":5,"kind":"restart","wf":"wf-1","step":-1,"detail":"server pid 9217 exited (signal: killed); new server pid 9218 started and replayed the on-disk progress log"}
 {"seq":6,"kind":"request","wf":"wf-1","step":-1,"detail":"attempt 2"}
 {"seq":7,"kind":"resume","wf":"wf-1","step":1,"detail":"progress store says steps 0..0 are done"}
 {"seq":8,"kind":"effect","wf":"wf-1","step":1,"detail":"applied (time #1 for this step); resource value=2"}

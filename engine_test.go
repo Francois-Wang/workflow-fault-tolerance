@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"math/rand"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -66,6 +69,10 @@ func TestMain(m *testing.M) {
 		serveMain(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "sink" {
+		sinkMain(os.Args[2:])
+		return
+	}
 	os.Exit(m.Run())
 }
 
@@ -84,5 +91,71 @@ func TestRealSIGKILL(t *testing.T) {
 		if v.Dup != c.wantDup || v.Missing != 0 || !v.Recovered || kills != 1 {
 			t.Errorf("%s: got %+v with %d kills", c.st, v, kills)
 		}
+	}
+}
+
+// Group commit must not lose or tear records under concurrency.
+func TestGroupCommit(t *testing.T) {
+	dir := t.TempDir()
+	w := newWAL(dir+"/g.wal", true)
+	w.group = true
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for k := 0; k < 25; k++ {
+				w.commit(fmt.Sprintf("rec %d %d", g, k))
+			}
+		}(g)
+	}
+	wg.Wait()
+	data, _ := os.ReadFile(dir + "/g.wal")
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 400 || w.fsyncs >= 400 || w.fsyncs == 0 {
+		t.Fatalf("got %d records in %d fsyncs", len(lines), w.fsyncs)
+	}
+	for _, l := range lines {
+		if len(strings.Fields(l)) != 3 {
+			t.Fatalf("torn record %q", l)
+		}
+	}
+}
+
+// A sink that records the key separately from the effect reopens the window;
+// one that records them together does not.
+func TestSinkCrash(t *testing.T) {
+	for _, c := range []struct {
+		atomic  bool
+		wantDup int
+	}{{true, 0}, {false, 1}} {
+		p := newProcExtSink(StepsIdem, 3, true, c.atomic)
+		p.spawn()
+		resp, err := unixClient(p.dir+"/sink.sock", false).Post("http://unix/arm?point=sink_between_effect_and_key&step=1", "text/plain", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		o := runClient(p, nil, "wf", nil, false, 10)
+		v := oracle(sinkFromLog(p.dir+"/sink.wal"), "wf", 3, o)
+		p.stop()
+		if v.Dup != c.wantDup || v.Missing != 0 || !v.Recovered {
+			t.Errorf("atomic=%v: got %+v", c.atomic, v)
+		}
+	}
+}
+
+// Checkpointing with truncation forgets old workflows; without it nothing is lost.
+func TestCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/p.wal"
+	os.WriteFile(path, []byte("step a 0 1\nstep a 1 2\nstep b 0 1\nstep b 1 2\nstep c 0 1\n"), 0o644)
+	st := openStore(path, false, 2, true, 0)
+	if len(st.Steps("a")) != 2 || len(st.Steps("b")) != 2 || len(st.Steps("c")) != 1 {
+		t.Fatalf("checkpoint lost state: %v %v %v", st.Steps("a"), st.Steps("b"), st.Steps("c"))
+	}
+	st = openStore(path, false, 2, true, 1) // reopen the checkpointed log, keep 1
+	if len(st.Steps("a")) != 0 || len(st.Steps("b")) != 2 || st.Steps("b")[1] != 2 || len(st.Steps("c")) != 1 {
+		t.Fatalf("truncation wrong: %v %v %v", st.Steps("a"), st.Steps("b"), st.Steps("c"))
 	}
 }

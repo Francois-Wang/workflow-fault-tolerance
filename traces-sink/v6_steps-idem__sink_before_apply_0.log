@@ -1,0 +1,8 @@
+# steps-idem, sink records key after effect; sink killed 1 time(s) at sink_before_apply:0; oracle: duplicate=0 missing=0 incorrect_responses=0
+# sink log follows (eff <workflow> <step> <resource value> [key] | key <key> <value>)
+eff wf-1 0 1
+key wf-1/0 1
+eff wf-1 1 2
+key wf-1/1 2
+eff wf-1 2 3
+key wf-1/2 3

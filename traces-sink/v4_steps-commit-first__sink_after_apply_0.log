@@ -1,0 +1,6 @@
+# steps-commit-first; sink killed 1 time(s) at sink_after_apply:0; oracle: duplicate=1 missing=0 incorrect_responses=1
+# sink log follows (eff <workflow> <step> <resource value> [key] | key <key> <value>)
+eff wf-1 0 1
+eff wf-1 0 2
+eff wf-1 1 3
+eff wf-1 2 4

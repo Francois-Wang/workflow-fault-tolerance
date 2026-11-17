@@ -40,14 +40,25 @@ func unixClient(sock string, keepAlive bool) *http.Client {
 type remoteSink struct{ c *http.Client }
 
 func (r *remoteSink) post(path string, q url.Values) string {
-	resp, err := r.c.Post("http://unix"+path+"?"+q.Encode(), "text/plain", nil)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "server: sink unreachable:", err)
-		os.Exit(3)
+	// If the sink is down (it may have crashed), keep retrying the same call.
+	// This is a retry at the level of one effect: it carries the same
+	// idempotency key if the strategy uses one, and nothing otherwise.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := r.c.Post("http://unix"+path+"?"+q.Encode(), "text/plain", nil)
+		if err == nil {
+			b, rerr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if rerr == nil && resp.StatusCode == 200 {
+				return string(b)
+			}
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintln(os.Stderr, "server: sink unreachable:", err)
+			os.Exit(3)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return string(b)
 }
 
 func (r *remoteSink) Apply(wf string, step int, key string, _ *Trace) int {
@@ -66,10 +77,12 @@ func serveMain(args []string) {
 	dir := fs.String("dir", "", "")
 	fsync := fs.Bool("fsync", true, "")
 	trace := fs.Bool("trace", false, "")
+	compact := fs.Bool("compact", false, "")
+	retain := fs.Int("retain", 0, "")
 	fs.Parse(args)
 
 	rs := &remoteSink{c: unixClient(*dir+"/sink.sock", true)}
-	s := &Server{strat: Strategy(*strat), n: *n, store: openStore(*dir+"/progress.wal", *fsync), eff: rs, kill: true}
+	s := &Server{strat: Strategy(*strat), n: *n, store: openStore(*dir+"/progress.wal", *fsync, *n, *compact, *retain), eff: rs, kill: true}
 	if *trace {
 		s.tr = &Trace{remote: rs.trace}
 	}
@@ -122,6 +135,10 @@ type Proc struct {
 	client *http.Client
 	ln     net.Listener
 
+	compact bool     // server checkpoints its log at startup
+	retain  int      // ... keeping only this many completed workflows (0 = all)
+	sup     *sinkSup // set when the sink is its own process
+
 	mu       sync.RWMutex // write-held while the server is being restarted
 	ch       *child
 	gen      int
@@ -162,7 +179,8 @@ func (p *Proc) spawn() {
 	exe, err := os.Executable()
 	must(err)
 	cmd := exec.Command(exe, "serve", "-strategy", string(p.strat), "-n", strconv.Itoa(p.n), "-dir", p.dir,
-		fmt.Sprintf("-fsync=%v", p.fsync), fmt.Sprintf("-trace=%v", p.tr != nil))
+		fmt.Sprintf("-fsync=%v", p.fsync), fmt.Sprintf("-trace=%v", p.tr != nil),
+		fmt.Sprintf("-compact=%v", p.compact), "-retain", strconv.Itoa(p.retain))
 	cmd.Stderr = os.Stderr
 	must(cmd.Start())
 	c := &child{cmd: cmd, dead: make(chan struct{})}
@@ -279,7 +297,12 @@ func (p *Proc) stop() {
 	defer p.mu.Unlock()
 	p.ch.cmd.Process.Kill()
 	<-p.ch.dead
-	p.ln.Close()
+	if p.ln != nil {
+		p.ln.Close()
+	}
+	if p.sup != nil {
+		p.sup.stop()
+	}
 	os.RemoveAll(p.dir)
 }
 
@@ -348,8 +371,11 @@ func realKill() {
 	fmt.Fprintln(brk, "strategy,kill_seed,wf_interrupted,wf_interrupted_more_than_once,median_recovery_us_single_interruption,median_recovery_us_all,mean_extra_effect_attempts_per_interrupted_wf")
 	fmt.Printf("\nexternal SIGKILL at random times: %d clients, %d workflows of %d steps, 2 ms per effect, kill every 20-60 ms\n", clients, clients*perClient, n)
 	fmt.Println("| strategy | kill seed | kills | duplicate effects | missing effects | incorrect responses | unrecovered | workflows with any violation | workflows interrupted | median workflow recovery (ms) | p99 (ms) | median server restart (ms) |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
+	var agg []string
 	for _, st := range strategies {
-		for _, seed := range []int64{1, 2, 3} {
+		var aK, aI, aD, aM, aV, aU int
+		var aRec []float64
+		for _, seed := range []int64{1, 2, 3, 4, 5, 6, 7, 8} {
 			p := newProc(st, n, false, false, 2*time.Millisecond)
 			p.spawn()
 			stop, done := make(chan struct{}), make(chan int)
@@ -408,10 +434,19 @@ func realKill() {
 			rs := append([]time.Duration(nil), p.restarts...)
 			p.stop()
 			row := fmt.Sprintf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f", st, seed, clients*perClient, kills, d, m, ic, u, viol, intr, pct(rec, 0.5), pct(rec, 0.99), pct(rs, 0.5))
+			aK, aI, aD, aM, aV, aU = aK+kills, aI+intr, aD+d, aM+m, aV+viol, aU+u
+			aRec = append(aRec, pct(rec1, 0.5)/1000)
 			fmt.Fprintf(brk, "%s,%d,%d,%d,%.0f,%.0f,%.2f\n", st, seed, intr, multi, pct(rec1, 0.5), pct(rec, 0.5), float64(extra)/float64(intr))
 			fmt.Fprintln(out, row)
 			fmt.Printf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %.1f | %.1f | %.1f |\n", st, seed, kills, d, m, ic, u, viol, intr, pct(rec, 0.5)/1000, pct(rec, 0.99)/1000, pct(rs, 0.5)/1000)
 		}
+		rm, rlo, rhi := med(aRec)
+		agg = append(agg, fmt.Sprintf("| %s | %d | %d | %d | %d | %d | %d | %d | %.1f [%.1f-%.1f] |", st, clients*perClient*8, aK, aI, aD, aM, aV, aU, rm, rlo, rhi))
+	}
+	fmt.Println("\ntotals over 8 kill seeds")
+	fmt.Println("| strategy | workflows | kills | workflows interrupted | duplicate effects | missing effects | workflows with any violation | unrecovered | median recovery after restart, ms: median over seeds [min-max] |\n|---|---|---|---|---|---|---|---|---|")
+	for _, l := range agg {
+		fmt.Println(l)
 	}
 }
 

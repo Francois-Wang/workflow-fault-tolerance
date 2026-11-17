@@ -1,0 +1,19 @@
+strategy,mode,completed_workflows_in_log,log_bytes_before,log_bytes_after,first_restart_us,median_later_restart_us
+dedup,"no checkpoint",10000,158890,158901,3735,3992
+dedup,"checkpoint, keep all",10000,158890,158901,5826,5887
+dedup,"checkpoint, keep last 10,000",10000,158890,158888,5759,6031
+dedup,"no checkpoint",100000,1688890,1688901,14888,14434
+dedup,"checkpoint, keep all",100000,1688890,1688901,29808,29212
+dedup,"checkpoint, keep last 10,000",100000,1688890,169994,19557,5803
+dedup,"no checkpoint",300000,5288890,5288901,51612,47253
+dedup,"checkpoint, keep all",300000,5288890,5288901,118740,111210
+dedup,"checkpoint, keep last 10,000",300000,5288890,179993,61171,5776
+steps,"no checkpoint",10000,715560,715612,8109,7734
+steps,"checkpoint, keep all",10000,715560,158901,9794,5884
+steps,"checkpoint, keep last 10,000",10000,715560,158888,10009,6063
+steps,"no checkpoint",100000,7555560,7555612,52213,51195
+steps,"checkpoint, keep all",100000,7555560,1688901,66874,32710
+steps,"checkpoint, keep last 10,000",100000,7555560,169994,56849,6014
+steps,"no checkpoint",300000,23555560,23555612,187632,165257
+steps,"checkpoint, keep all",300000,23555560,5288901,261806,130731
+steps,"checkpoint, keep last 10,000",300000,23555560,179993,197502,6787
