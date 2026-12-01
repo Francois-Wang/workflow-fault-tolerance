@@ -2,7 +2,7 @@
 
 A Go prototype and fault-injection harness that compares recovery mechanisms for a stateful workflow whose effects go to an external sink, kept separate from the engine's progress store. The research question: **which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose?**
 
-Start with the [Conclusions in RESULTS.md](RESULTS.md#conclusions).
+The capstone report is [report/main.pdf](report/main.pdf) (LaTeX source in `report/`; ACM two-column format). For every experiment in detail, see [RESULTS.md](RESULTS.md).
 
 ## How it fits together
 
@@ -44,6 +44,7 @@ The effect and the progress commit are always two separate operations; nothing m
 - [engine_test.go](engine_test.go) — tests pinning the boundary results.
 - [plots.py](plots.py) — the three plots in `results/`.
 - [reproduce.sh](reproduce.sh) — reruns every experiment and rewrites `results/` and `traces*/`.
+- `report/` — the capstone report: `main.tex`, `refs.bib`, and `figures/make_figures.py`, which builds the three data figures from `results/`. To rebuild the PDF, run `latexmk -pdf main.tex` there, or upload `report/overleaf-upload.zip` (made by zipping those files) to Overleaf.
 - `results/` — one CSV per experiment (raw data) and a markdown table (what the program printed), plus plots.
 - `traces/` — one JSONL trace per (strategy, failure point) from experiment 1; `traces-real/` — the same from real process kills (experiment 5); `traces-sink/` — the sink's log for each sink-crash run (experiment 9).
 
