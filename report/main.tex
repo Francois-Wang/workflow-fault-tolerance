@@ -12,9 +12,11 @@
 \newcommand{\strat}[1]{\texttt{#1}}
 \newcommand{\E}[1]{E#1}
 \newcommand{\pt}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\repocommit}{\texttt{09b9c06}}
 
 \settopmatter{printacmref=false,printccs=false,printfolios=true}
 \renewcommand\footnotetextcopyrightpermission[1]{}
+\raggedbottom
 
 \begin{document}
 
@@ -23,15 +25,8 @@
 
 \author{Francis Wang}
 \affiliation{%
-  \department{M.S. Capstone Project, Computer Science}
-  \institution{University of California, Los Angeles}
-  \city{Los Angeles}
-  \state{CA}
-  \country{USA}}
-
-\author{Konstantinos Kallas}
-\affiliation{%
-  \department{Capstone Advisor}
+  \position{M.S. Capstone Project \textbullet{} Advisor: Konstantinos Kallas}
+  \department{Computer Science Department}
   \institution{University of California, Los Angeles}
   \city{Los Angeles}
   \state{CA}
@@ -40,7 +35,7 @@
 \renewcommand{\shortauthors}{F. Wang}
 
 \begin{abstract}
-Workflow engines record durable progress so that a multi-step workflow can resume after a crash, but the external effect of each step lives in another system. When a crash, a lost reply or a repeated request falls between an effect and the record of it, the effect can be applied twice or not at all. This report asks which recovery mechanism is sufficient for which failure, and what each one costs. We built a Go workflow prototype and a fault-injection harness that injects failures at every point around a step's effect and its progress commit. Crashes are simulated in-process or are real \texttt{SIGKILL}s of separate server and sink processes, and an oracle that reads only the effect sink judges every run. Retries and request deduplication fail at almost every crash point. Durable step tracking narrows the duplicate window to a single step but cannot close it: with a 2\,ms effect call, 96\% of interrupted workflows fell into that window. Exactly-once effects needed two additions: a per-step idempotency key that the sink records atomically with the effect, and a conditional step commit that stops two overlapping executions from recording the same step. We state four conditions this result depends on and break three of them experimentally. Step tracking costs 1.7--1.9$\times$ in failure-free throughput because it doubles the durable writes; the keys cost 4--5\% without fsync and up to about 10\% with it.
+Workflow engines record durable progress so that a multi-step workflow can resume after a crash, but the external effect of each step lives in another system. When a crash, a lost reply or a repeated request falls between an effect and the record of it, the effect can be applied twice or not at all. This report asks which recovery mechanism is sufficient for which failure, and what each one costs. We built a Go workflow prototype and a fault-injection harness that injects failures at every point around a step's effect and its progress commit. Crashes are simulated in-process or are real \texttt{SIGKILL}s of separate server and sink processes, and an oracle that reads only the effect sink judges every run. Retries and request deduplication left duplicate effects at nearly every crash point. Durable step tracking narrowed the duplicate window to a single step but did not close it: because our sink completes an operation it has accepted even after the executor dies, 96\% of the workflows interrupted during 2\,ms effect calls ended with a duplicate. Two additions removed every observed violation: a per-step idempotency key that the sink records atomically with the effect, and, because our progress record counts completed steps, a conditional progress commit that stops overlapping executions from advancing it twice for one step. We give an invariant argument for this design, state its assumptions, and break three of them experimentally. Step tracking costs 1.7--1.9$\times$ in failure-free throughput because it doubles the durable writes; the keys cost 4--5\% without fsync and up to about 10\% with it.
 \end{abstract}
 
 \keywords{fault tolerance, workflows, serverless, exactly-once, idempotency, fault injection}
@@ -112,14 +107,16 @@ Durable execution engines such as Azure Durable Functions~\cite{burckhardt2021du
 
 This creates a gap that no engine-side mechanism can close by itself. A step's effect and the record that the step finished are two operations in two systems. If the executor crashes after the effect but before the record is durable, the engine cannot tell whether the effect happened; replaying the step may apply it twice. Production systems acknowledge this as a contract with the developer: Durable Functions guarantees only at-least-once execution of activities and asks developers to use ``stable, operation-specific idempotency keys and atomic service-side deduplication''~\cite{msft2026durabletask}, and Temporal recommends that activities be idempotent~\cite{temporal2026activity}. Such guidance states what developers must do; it does not show which failures each mechanism actually covers, how often the uncovered failures occur, or what the protection costs.
 
-This project asks: \emph{which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose?} We answer it experimentally. We built a small workflow engine in Go with five interchangeable recovery strategies, an effect sink kept deliberately separate from the progress store, and a harness that injects crashes, lost replies and repeated requests at every point around a step's effect and its progress commit. An oracle that reads only the sink's record of applied effects judges every run. Throughout, the effect and the progress commit are never made atomic with each other: that boundary is the object of study. This report makes four contributions:
+This project asks: \emph{which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose?} We answer it experimentally. We built a small workflow engine in Go with six recovery strategies that share one interface: the three from the project proposal (retries, request deduplication and durable step tracking), a commit-first control, the targeted improvement (sink-side idempotency keys), and a refinement of it that the evaluation showed was needed. An effect sink is kept deliberately separate from the progress store, and a harness injects crashes, lost replies and repeated requests at every point around a step's effect and its progress commit. An oracle that reads only the sink's record of applied effects judges every run. Throughout, the effect and the progress commit are never made atomic with each other: that boundary is the object of study. This report makes four contributions:
 
 \begin{itemize}
-\item A fault-injection harness with deterministic, replayable schedules and two crash modes, simulated and real \texttt{SIGKILL}, which agree on all 85 failure-point cases (\cref{sec:method}).
-\item A failure-point map showing which mechanism is sufficient for which failure, and measurements of how often each unprotected window is hit. With a real 2\,ms effect call, durable step tracking duplicated an effect in 96\% of interrupted workflows (\cref{sec:sufficient}).
-\item The conditions under which exactly-once effects hold. A sink-side idempotency key is necessary but not sufficient; overlapping executions of the same workflow also require a conditional step commit. We state four conditions and break three of them experimentally (\cref{sec:conditions}).
-\item A cost analysis that explains where the overheads come from, not only how large they are: durable writes, restart time as the log grows, the retention trade-off that truncation shifts onto the sink, and the effect of group commit and admission control (\cref{sec:cost}).
+\item A fault-injection harness with deterministic, replayable schedules and two crash modes, simulated and real \texttt{SIGKILL}, which agree on all 85 runs of the failure-point map (\cref{sec:method}).
+\item A failure-point map showing which mechanism is sufficient for which failure, and measurements of how often each unprotected window is hit. In our implementation, where the sink completes an operation it has accepted even if the caller dies, durable step tracking duplicated an effect in 96\% of the workflows interrupted during 2\,ms effect calls (\cref{sec:sufficient}).
+\item An analysis of what avoiding duplicate and missing effects requires. A sink-side idempotency key prevents duplicate effects, but in our counter-based progress representation overlapping executions can still advance the progress record twice for one step; an atomic conditional progress commit prevents this. We give an invariant argument for the resulting design, state its assumptions, and break three of them experimentally (\cref{sec:conditions}).
+\item A cost analysis that explains where the overheads come from, not only how large they are: durable writes, restart time as the log grows, the retention trade-off that truncation shifts onto the sink, and the behaviour of group commit and admission control under sustained load (\cref{sec:cost}).
 \end{itemize}
+
+\noindent \cref{app:experiments} maps every experiment to its configuration, sample size and result file.
 
 % ======================================================================
 \section{Background and Related Work}
@@ -129,7 +126,7 @@ This project asks: \emph{which recovery mechanism is sufficient for a given fail
 
 \paragraph{Fault-tolerant stateful serverless.} Beldi provides fault-tolerant, transactional stateful serverless workflows by logging every operation on the functions' own state~\cite{zhang2020beldi}. Boki builds stateful serverless computing on shared logs~\cite{jia2021boki}, Halfmoon reduces the logging these protocols need~\cite{qi2023halfmoon}, and AFT interposes a shim between functions and storage to make retried functions' updates atomic~\cite{sreekanti2020aft}. These systems achieve strong guarantees because the state is in storage they control. We study the complementary case: an external effect the engine does not control, where the only protocol hooks are what the sink itself offers.
 
-\paragraph{Classic techniques.} The end-to-end argument~\cite{saltzer1984e2e} predicts our central result: duplicate suppression that must hold end to end has to be implemented at the endpoint, here the sink. Idempotency keys are the standard way services offer this~\cite{stripe2026idempotent}. Write-ahead logging~\cite{mohan1992aries} and group commit~\cite{dewitt1984mainmemory} underlie the progress store. Leases~\cite{gray1989leases} and fencing tokens~\cite{kleppmann2017ddia} prevent two executors from acting on the same object, which is the problem behind our overlapping-execution result. Stream processors obtain exactly-once output by making the sink take part in the commit protocol~\cite{carbone2017flink}. Lineage-driven fault injection~\cite{alvaro2015ldfi} searches for failure combinations that violate correctness; we instead enumerate every crash point of a small, fixed workflow. SEDA~\cite{welsh2001seda} motivates the admission control in \cref{sec:load}.
+\paragraph{Classic techniques.} The end-to-end argument~\cite{saltzer1984e2e} predicts our central result: duplicate suppression that must hold end to end has to be implemented at the endpoint, here the sink. Idempotency keys are the standard way services offer this~\cite{stripe2026idempotent}. Write-ahead logging~\cite{mohan1992aries} and group commit~\cite{dewitt1984mainmemory} underlie the progress store. Leases~\cite{gray1989leases} and fencing tokens~\cite{kleppmann2017ddia} stop a stale executor from acting at all, including on external systems. The conditional progress commit we use is weaker: it only stops the progress record from advancing twice for one step, which suffices here because the keys already make a stale executor's calls to the sink harmless. Stream processors obtain exactly-once output by making the sink take part in the commit protocol~\cite{carbone2017flink}. Lineage-driven fault injection~\cite{alvaro2015ldfi} searches for failure combinations that violate correctness; we instead enumerate every crash point of a small, fixed workflow. SEDA~\cite{welsh2001seda} motivates the admission control in \cref{sec:load}.
 
 None of the mechanisms we evaluate is new. The contribution is a controlled, failure-point-by-failure-point comparison under one failure model, with the costs explained.
 
@@ -137,17 +134,15 @@ None of the mechanisms we evaluate is new. The contribution is a controlled, fai
 \section{System and Failure Model}
 \label{sec:model}
 
-
-
 \subsection{Workflows, effects and components}
 
-A workflow has a stable ID and a fixed sequence of $n$ steps. Step $i$ performs one effect at the sink: ``increment the resource named by the workflow ID by one''. The effect is deliberately not idempotent, so every duplicate is visible. The specified outcome is that each of the $n$ effects is applied exactly once and that the client receives one completed response carrying the value $n$.
+A workflow has a stable ID and a fixed sequence of $n$ steps. Step $i$ performs one effect at the sink: ``increment the resource named by the workflow ID by one''. The effect is deliberately not idempotent, so every duplicate is visible. The specified outcome is that each of the $n$ effects is applied exactly once and that every completed response the client receives carries the value $n$; a repeated request may legitimately receive the same logical result again.
 
 \cref{fig:arch} shows the components. The \emph{client} sends a request with the workflow ID and resends the same ID when it gets an error. The \emph{executor} runs the steps; all of its state is volatile. The \emph{progress store} is an append-only log on disk. The \emph{effect sink} is a separate durable system that applies effects and logs every application. A design rule holds in every experiment: an effect and a progress commit are two separate operations, and nothing makes them atomic with each other.
 
 \subsection{Recovery strategies}
 
-\cref{tab:strategies} lists the strategies. All use the same API, workload and sink. \strat{steps-commit-first} is a control: it records each step before performing it. \strat{steps-idem} is the targeted improvement from the project proposal: the engine attaches the key \textit{id}/\textit{i} to each effect, and the sink checks and records the key in the same log record as the effect. \strat{steps-idem-cas} adds a conditional commit, motivated in \cref{sec:overlap}.
+\cref{tab:strategies} lists the strategies. All use the same API, workload and sink. The first three are the strategies from the project proposal. \strat{steps-commit-first} is a control that records each step before performing it. \strat{steps-idem} is the targeted improvement: the engine attaches the key \textit{id}/\textit{i} to each effect, and the sink checks and records the key in the same log record as the effect. \strat{steps-idem-cas} adds a conditional progress commit, motivated in \cref{sec:overlap}. The first five are compared throughout; \strat{steps-idem-cas} was added after the overlapping-execution experiment and is evaluated there and on the failure-point map.
 
 \begin{table}[t]
 \caption{Recovery strategies. All share one API, workload and sink.}
@@ -162,16 +157,16 @@ Strategy & Durable state & On retry or restart \\
 \strat{steps} & one record per step, after its effect & resume at the first unrecorded step \\
 \strat{steps-commit-first} & one record per step, before its effect & as \strat{steps} (control) \\
 \strat{steps-idem} & as \strat{steps} & as \strat{steps}; each effect carries key \textit{id}/\textit{i}, recorded by the sink atomically with the effect \\
-\strat{steps-idem-cas} & as \strat{steps} & as \strat{steps-idem}; step $i$ is recorded only if exactly $i$ steps are recorded \\
+\strat{steps-idem-cas} & as \strat{steps} & as \strat{steps-idem}; step $i$ is recorded only if exactly $i$ steps are recorded (conditional progress commit) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Failure model and crash points}
 
-The base model is crash-stop of the executor with restart: durable state in the progress store and the sink survives, at most one executor runs a workflow at a time, and the sink and progress store do not fail. Three extensions relax it: the sink also crashes and restarts; the server and the sink crash in the same run; and a repeated request arrives while the first execution is still running, so two executors run the same workflow at once. Power loss, disk corruption, network partitions and Byzantine faults are out of scope.
+The base model is crash-recovery. The executor process may fail at any point and restart; persistent storage, meaning the progress log and the sink's log, survives process failure; at most one executor runs a given workflow at a time; and the sink and the progress store do not fail. Three extensions relax it: the sink also crashes and restarts; the server and the sink crash in the same run; and a repeated request arrives while the first execution is still running, so two executors run the same workflow at once. Power loss, disk corruption, network partitions and Byzantine faults are out of scope.
 
-Server faults are injected at named points: before and after each step's effect, before and after each step's commit (\cref{fig:timeline}), before and after the request-level completion record, after completion with the reply dropped (\pt{reply_lost}), and as a repeated request after a successful reply (\pt{dup_request}). With three steps this gives 17 points. Sink faults are injected before an effect is applied, after it is applied but before the sink replies, and, for a sink that writes the key as a separate record, between the two writes.
+Server faults are injected at named points: before and after each step's effect, before and after each step's commit (\cref{fig:timeline}), before and after the request-level completion record, after completion with the reply dropped (\pt{reply_lost}), and as a repeated request after a successful reply (\pt{dup_request}). With three steps this gives 16 fault scenarios, which we run together with a failure-free baseline. Sink faults are injected before an effect is applied, after it is applied but before the sink replies, and, for a sink that writes the key as a separate record, between the two writes.
 
 \subsection{Correctness oracle}
 
@@ -183,13 +178,13 @@ The oracle reads only the sink's log of applied effects and the replies the clie
 
 The prototype is about 3,000 lines of Go in a single binary that acts as client, server, sink or experiment driver. Logs are append-only files with optional \texttt{fsync} per record and optional group commit. The progress store can checkpoint, compacting its log and optionally forgetting old workflows.
 
-\paragraph{Two crash modes.} In the \emph{simulated} mode the executor runs in the harness process and a crash unwinds its stack, discarding all volatile state, while the logs live outside it. In the \emph{real} mode the server is a separate OS process that rebuilds its state by replaying its on-disk log at startup, and a crash is a real \texttt{SIGKILL}, either self-sent at a named point or sent by the harness at random times. The sink is reached over a Unix socket and, for the sink-failure experiments, runs as its own restartable process. The two modes gave identical oracle verdicts on all 85 combinations of strategy and failure point (5 strategies $\times$ 17 points, 70 real kills), which justifies using the faster simulated mode where real processes add nothing.
+\paragraph{Two crash modes.} In the \emph{simulated} mode the executor runs in the harness process and a crash unwinds its stack, discarding all volatile state, while the logs live outside it. In the \emph{real} mode the server is a separate OS process that rebuilds its state by replaying its on-disk log at startup, and a crash is a real \texttt{SIGKILL}, either self-sent at a named point or sent by the harness at random times. The sink is reached over a Unix socket and, for the sink-failure experiments, runs as its own restartable process. The two modes gave identical oracle verdicts on all 85 runs of the failure-point map (5 strategies, each with 16 fault scenarios and the baseline; 70 real kills), which justifies using the faster simulated mode where real processes add nothing.
 
 \paragraph{Schedules.} Deterministic schedules fire once at one named point. Random-by-point schedules fail each point with probability $p$, drawn from a generator seeded by a hash of the seed and the workflow ID, so results do not depend on thread interleaving. Both reproduce exactly. Random-in-time schedules send \texttt{SIGKILL} at seeded random intervals or start a second executor at a seeded random offset; their counts vary slightly between runs because they depend on OS timing.
 
 \paragraph{Performance methodology.} Failure-free runs compare strategies in the same repetition, in rotated order, so that drift in disk speed affects all of them alike. \strat{steps-commit-first} does exactly the same work as \strat{steps} when nothing fails, so its ratio to \strat{steps} serves as a noise floor. Closed-loop runs use a fixed number of clients; open-loop runs use Poisson arrivals at a fixed rate and measure latency from each request's scheduled arrival. All measurements were taken on an Apple M3 Pro laptop (11 cores, 18\,GB) running macOS 14.6 and Go 1.26, where Go's \texttt{fsync} issues \texttt{F\_FULLFSYNC}.
 
-\paragraph{Experiments and reproducibility.} The project comprises 19 experiments, referred to here as \E{1}--\E{19} with the numbering of the repository's results file. A single script reruns all of them in about 40 minutes; rerunning the deterministic ones in a fresh copy reproduced their result files byte for byte.
+\paragraph{Experiments and reproducibility.} The project comprises 19 experiments, referred to here as \E{1}--\E{19} with the numbering of the repository's results file, plus a sustained-load check, \E{18b}. \cref{app:experiments} lists each one's configuration, sample size, command and result file. The code and data used in this report are at commit \repocommit{} of the project repository. A single script reruns every experiment in about 40 minutes; rerunning the deterministic ones in a fresh copy reproduced their result files byte for byte.
 
 % ======================================================================
 \section{Which Mechanism Is Sufficient?}
@@ -200,7 +195,7 @@ The prototype is about 3,000 lines of Go in a single binary that acts as client,
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/failure_map.pdf}
-\caption{Outcome of one injected failure per run (\E{1}; three-step workflow). ``$k$d'': $k$ duplicate effects; ``$k$m'': $k$ missing effects; blank: correct. Every run recovered, and every non-blank cell also produced an incorrect completed response. Real \texttt{SIGKILL}s gave the same map (\E{5}). The \strat{steps-idem-cas} column is from \E{19}.}
+\caption{Outcome of one injected failure per run (\E{1}; three-step workflow; 16 fault scenarios and the failure-free baseline, row \pt{none}). ``$k$d'': $k$ duplicate effects; ``$k$m'': $k$ missing effects; blank: correct. Every run recovered, and every non-blank cell also produced an incorrect completed response. Real \texttt{SIGKILL}s gave the same map (\E{5}). The \strat{steps-idem-cas} column is from \E{19}.}
 \label{fig:map}
 \end{figure}
 
@@ -228,39 +223,50 @@ Strategy & \E{2} & \E{6} & \E{15} & \E{19} \\
 \end{tabular}
 \end{table}
 
-\cref{tab:random} shows how often these windows are hit when failures are random. With every fault point equally likely (\E{2}), \strat{steps} and \strat{steps-commit-first} have the same number of affected workflows, because their bad windows contain the same number of points. Real crashes arriving at arbitrary times tell a different story (\E{6}). With a 2\,ms effect call, 1,688 of the 1,759 workflows that a kill interrupted under \strat{steps} (96\%) ended with a duplicate. A kill usually arrives while the executor waits for the sink; the sink still applies the effect, and the commit never happens. The uncertain window therefore lasts as long as the effect call (\cref{fig:timeline}), not a few instructions. \strat{steps-commit-first} lost effects in only 25 workflows: its window runs only from the commit until the request leaves for the sink, after which the sink applies the effect even if the server has died. The two orderings are therefore not symmetric. At-least-once fails often but visibly; at-most-once fails rarely but silently. \strat{dedup} was no better than \strat{retry} here, because almost no kill lands after its completion record is written.
+\cref{tab:random} shows how often these windows are hit when failures are random. With every fault point equally likely (\E{2}), \strat{steps} and \strat{steps-commit-first} have the same number of affected workflows, because their bad windows contain the same number of points. Real crashes arriving at arbitrary times tell a different story (\E{6}). With a 2\,ms effect call, 1,688 of the 1,759 workflows that a kill interrupted under \strat{steps} (96\%) ended with a duplicate. In our implementation the sink completes an operation it has accepted even if the executor that sent it dies. A kill usually arrives while the executor waits for the sink, so the effect is still applied and the commit never happens: the vulnerable interval spans most of the effect call and the subsequent progress commit (\cref{fig:timeline}). \strat{steps-commit-first} lost effects in only 25 workflows, because its window runs only from the commit until the request leaves for the sink. Both numbers depend on this execution model. A sink that abandoned operations from callers that had died, or a dispatch path with different timing, would shift them. Under our model the two orderings are far from symmetric: at-least-once fails often but visibly, and at-most-once fails rarely but silently. \strat{dedup} was no better than \strat{retry} here, because almost no kill lands after its completion record is written.
 
 \subsection{When the sink fails}
 
-Killing the sink inside an effect (\E{9}) recreates the lost-reply problem one level down. If the sink applies an effect and dies before replying, the executor cannot tell whether the effect happened, and its retry of the same call applies it again. This produced one duplicate for every strategy without a key, including both step-tracking orders, because no engine-side record can help when the engine never got an answer. Keys fixed this only when the sink wrote the effect and its key as one log record; a sink that wrote the key in a separate record duplicated the effect after a crash between the two writes. With the server and the sink both killed at random (\E{15}), \strat{steps-idem} with the atomic key had no violation in 2,400 workflows over 336 kills, while the separate-key sink failed 7 times. \strat{steps-commit-first} duplicated 7 effects and lost 211, because while the sink is down the executor waits on a step it has already recorded, and a server kill during that wait loses the effect.
+Killing the sink inside an effect (\E{9}) recreates the lost-reply problem one level down. If the sink applies an effect and dies before replying, the executor cannot tell whether the effect happened, and its retry of the same call applies it again. This produced one duplicate for every strategy without a key, including both step-tracking orders, because no engine-side record can help when the engine never got an answer. Keys fixed this only when the sink wrote the effect and its key as one log record; a sink that wrote the key in a separate record duplicated the effect after a crash between the two writes. Microsoft's guidance for activities makes the same point about service-side deduplication: ``a separate check for an existing result before writing isn't sufficient to prevent concurrent duplicates''~\cite{msft2026durabletask}. With the server and the sink both killed at random (\E{15}), \strat{steps-idem} with the atomic key had no violation in 2,400 workflows over 336 kills, while the separate-key sink failed 7 times. \strat{steps-commit-first} duplicated 7 effects and lost 211, because while the sink is down the executor waits on a step it has already recorded, and a server kill during that wait loses the effect.
 
 \subsection{Overlapping executions}
 \label{sec:overlap}
 
-The experiments above always repeated a request after the first execution had finished or crashed. A client that times out may instead resend while the first execution is still running, so that two executors run the same workflow at once (\E{19}). Keys stop the duplicate effects, but they do not protect the progress record. If both executors finish step~0, both record it, and the record claims two completed steps when only one exists. In the clearest case, both executors crash right after recording step~0 and the client's retry resumes at step~2, so step~1 is never applied and the client receives a wrong completed response. With random overlaps and crashes, this affected 135 of 3,000 workflows under \strat{steps-idem} (\cref{tab:random}). Some lost an effect; others replied ``completed'' while the last step was still running, because a reader saw a record that already counted $n$ steps.
+The experiments above always repeated a request after the first execution had finished or crashed. A client that times out may instead resend while the first execution is still running, so that two executors run the same workflow at once (\E{19}). Keys stop the duplicate effects, but they do not protect the progress record. Our progress record is a list of completed steps whose length says how far the workflow got, so in this counter-based representation overlapping executions can advance progress twice for the same step. If both executors finish step~0, both append it, and the record claims two completed steps when only one exists. In the clearest case, both executors crash right after recording step~0 and the client's retry resumes at step~2, so step~1 is never applied and the client receives a wrong completed response. With random overlaps and crashes, this affected 135 of 3,000 workflows under \strat{steps-idem} (\cref{tab:random}). Some lost an effect; others replied ``completed'' while the last step was still running, because a reader saw a record that already counted $n$ steps.
 
-The fix is a conditional step commit: step $i$ is recorded only if exactly $i$ steps are already recorded, and an executor that loses this compare-and-set continues from the recorded progress instead of recording again. It is a minimal form of the fencing that leases and fencing tokens provide~\cite{gray1989leases,kleppmann2017ddia}. With it, the progress record never overran and no workflow had a violation, and the 17-point map of \cref{fig:map} was unchanged. Microsoft's guidance makes the same point: ``a separate check for an existing result before writing isn't sufficient to prevent concurrent duplicates''~\cite{msft2026durabletask}.
+An atomic conditional progress commit prevents this overcounting. Step $i$ is recorded only if exactly $i$ steps are already recorded, and an executor that loses this compare-and-set continues from the recorded progress instead of recording again. With it, the progress record never overran and no workflow had a violation, and the map of \cref{fig:map} was unchanged. Other designs avoid the problem differently. Recording completed step IDs as a set makes a second record for the same step harmless. Serializing the executions of a workflow, for example with a lease, prevents the overlap itself, including any external calls a stale executor might make. The conditional progress commit does not stop a stale executor from calling the sink; the keys are what make those calls harmless.
 
-\subsection{Conditions for exactly-once effects}
+\subsection{Why \strat{steps-idem-cas} avoids these violations}
 \label{sec:conditions}
 
+Under the stated failure model, \strat{steps-idem-cas} produced no observed correctness violation in any evaluated scenario. Zero observed violations is not a proof, so we sketch why the design is safe under its assumptions, which \cref{tab:conditions} lists. Consider one workflow $w$ with steps $0,\dots,n-1$.
+
+\begin{enumerate}
+\item \emph{At most one application per step.} The sink checks for key $w/i$ and, if it is absent, applies the effect and records the key in the same log record, which it replays after a restart. While the key is retained, every later call with that key returns the recorded result without applying the effect, whoever sends it: a client retry, a recovering executor, or an overlapping one.
+\item \emph{Recorded progress implies applied effects.} An executor records step $i$ only after the sink has returned a result for key $w/i$. Every recorded step's effect has therefore been applied.
+\item \emph{Progress is a contiguous prefix.} Step $i$ is recorded only if exactly $i$ steps are recorded, and the check and the append are one atomic operation on the store. The record therefore always lists steps $0,\dots,k-1$ once each, and $k$ never exceeds the number of steps whose effects have been applied. An executor resumes at step $k$ and never skips a step, and a reader that sees $k = n$ knows that all $n$ effects have been applied.
+\item \emph{Completed responses are correct.} An executor replies only once steps $0,\dots,n-1$ are recorded, by itself or, after a failed conditional commit, by another executor. The value it returns is the sink's result for step $n-1$, which is $n$ because, by (1)--(3), each step's effect was applied exactly once.
+\end{enumerate}
+
+\noindent Points (1)--(3) give no duplicate and no skipped effect, and (4) gives correct completed responses. Eventual completion additionally requires that the client keeps retrying, that failures eventually stop long enough for one execution to finish, and that the sink is reachable. The argument needs the key to be retained for as long as \emph{any} replay of the step is possible: client retries, recovery after a restart, and delayed or overlapping executions, not only the client's next retry.
+
 \begin{table}[t]
-\caption{Conditions under which \strat{steps-idem-cas} gives exactly-once effects, and what happened when an experiment broke each.}
+\caption{Assumptions of the argument in \cref{sec:conditions}, and what happened when an experiment broke each.}
 \label{tab:conditions}
 \footnotesize
 \begin{tabular}{@{}L{3.05cm}L{0.7cm}L{3.95cm}@{}}
 \toprule
-Condition & Exp. & When broken \\
+Assumption & Exp. & When broken \\
 \midrule
-The sink records the key atomically with the effect & \E{9}, \E{15} & a crash between the two writes duplicates the effect; 7 of 2,400 workflows under random kills \\
-The sink keeps each key at least as long as a client may retry & \E{10}, \E{16} & duplicates track the tail of the retry-delay distribution (\cref{fig:retention}) \\
-Only one executor records each step & \E{19} & 135 of 3,000 workflows: skipped steps or early completion \\
-Steps are deterministic & --- & assumed throughout; not tested \\
+The sink applies the effect and records its key atomically & \E{9}, \E{15} & a crash between the two writes duplicates the effect; 7 of 2,400 workflows under random kills \\
+The sink keeps each key for as long as any replay of that step is possible & \E{10}, \E{16} & duplicates track the tail of the replay-delay distribution (\cref{fig:retention}) \\
+Progress cannot advance twice for one step (here: conditional progress commit) & \E{19} & 135 of 3,000 workflows: skipped steps or early completion \\
+Steps are deterministic; persistent storage survives process failure & --- & assumed throughout; not tested \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\cref{tab:conditions} collects the conditions. Together they say that the keys do not remove the need for an atomic commit. They move it from across two systems, the engine's progress and the external effect, where it is unavailable here, to inside one system, the sink, where it is a single log record. They also move unbounded state from the engine's log to the sink's key table, which \cref{sec:retention} quantifies. This is the end-to-end argument~\cite{saltzer1984e2e} made concrete: engine-side mechanisms can only shrink the window, and closing it requires the endpoint's participation.
+The keys do not remove the need for an atomic commit. They move it from across two systems, the engine's progress and the external effect, where it is unavailable here, to inside one system, the sink, where it is a single log record. They also move unbounded state from the engine's log to the sink's key table, which \cref{sec:retention} quantifies. This is the end-to-end argument~\cite{saltzer1984e2e} made concrete: engine-side mechanisms can only shrink the window, and closing it requires the endpoint's participation.
 
 % ======================================================================
 \section{What Does It Cost?}
@@ -275,7 +281,7 @@ Steps are deterministic & --- & assumed throughout; not tested \\
 
 \subsection{Failure-free overhead}
 
-Cost follows the number of durable writes. Every strategy performs $n$ sink writes per workflow; \strat{dedup} adds one progress write and step tracking adds $n$. In interleaved runs (\cref{fig:costs}a), step tracking had 1.7--1.9$\times$ lower throughput than \strat{retry} with and without fsync, close to the 2$\times$ that doubling the writes predicts, and \strat{dedup}'s single extra write mattered less as workflows grew longer. The idempotency key adds no engine writes. Without fsync it cost 4--5\% of throughput relative to \strat{steps}, against a noise floor of about 1\%. With fsync it cost about 10\% for two-step workflows and was indistinguishable from noise for longer ones. At the sink it roughly doubles the bytes per effect in our record format. Step tracking's log grows by about 18 bytes per step, whereas \strat{dedup} stores a constant 16 bytes per workflow. The conditional commit adds a comparison under the store's lock and no writes; we did not measure its throughput separately.
+Cost follows the number of durable writes. Every strategy performs $n$ sink writes per workflow; \strat{dedup} adds one progress write and step tracking adds $n$. In interleaved runs (\cref{fig:costs}a), step tracking had 1.7--1.9$\times$ lower throughput than \strat{retry} with and without fsync, close to the 2$\times$ that doubling the writes predicts, and \strat{dedup}'s single extra write mattered less as workflows grew longer. The idempotency key adds no engine writes. Without fsync it cost 4--5\% of throughput relative to \strat{steps}, against a noise floor of about 1\%. With fsync it cost about 10\% for two-step workflows and was indistinguishable from noise for longer ones. At the sink it roughly doubles the bytes per effect in our record format. Step tracking's log grows by about 18 bytes per step, whereas \strat{dedup} stores a constant 16 bytes per workflow. The conditional progress commit adds a comparison under the store's lock and no writes; its cost became visible only under sustained saturation (\cref{sec:load}).
 
 \subsection{Recovery time}
 
@@ -293,35 +299,96 @@ Durable progress also slows every restart, because the server replays its log (\
 \label{fig:retention}
 \end{figure}
 
-Truncation means forgetting. After truncation, a late repeat of a forgotten workflow looked new to \strat{dedup} and \strat{steps} and ran again in full. \strat{steps-idem} survived only because the sink still had the keys, so truncation moves the unbounded state into the sink rather than removing it. \cref{fig:retention} shows the resulting trade-off. When the sink forgets keys after $W$ ticks, a retry after an uncertain crash duplicates its step exactly when its delay exceeds $W$. The measured duplicates match the prediction $\textit{crashes} \times P(\textit{delay} > W)$, falling from 1,237 at $W = 100$ to 2 at $W = 10{,}000$, while the keys held grow from 420 to 40,018. With a heavy-tailed retry delay no finite window gives zero duplicates. A system can make the rule enforceable by having clients stop retrying after a deadline shorter than the key window.
+Truncation means forgetting. After truncation, a late repeat of a forgotten workflow looked new to \strat{dedup} and \strat{steps} and ran again in full. \strat{steps-idem} survived only because the sink still had the keys, so truncation moves the unbounded state into the sink rather than removing it. \cref{fig:retention} shows the resulting trade-off. When the sink forgets keys after $W$ ticks, a retry after an uncertain crash duplicates its step exactly when its delay exceeds $W$. The measured duplicates match the prediction $\textit{crashes} \times P(\textit{delay} > W)$, falling from 1,237 at $W = 100$ to 2 at $W = 10{,}000$, while the keys held grow from 420 to 40,018. With a heavy-tailed retry delay no finite window gives zero duplicates. A system can make the rule enforceable by bounding how late any replay can arrive, for example by having clients stop retrying after a deadline shorter than the key window.
 
 \subsection{Where the overhead comes from, and load}
 \label{sec:load}
 
 With group commit, concurrent writers share one fsync, which raised throughput 8--15$\times$ at 32 clients (\E{11}). Step tracking then reached only a third of \strat{retry}'s throughput, against a half with one client. \cref{fig:costs}b explains why. A workflow's time is almost entirely spent waiting for durable writes, and step tracking waits for 8 of them in sequence instead of 4. On this laptop, each of those waits is also longer: fsyncs on two files at once took 4.9\,ms each instead of 2.6\,ms, and total fsyncs per second barely rose (379 to 390). \strat{retry} writes only the sink's log and never competes with itself. The factor of two from sequential writes is inherent; the collision is an artefact of putting both logs on one disk, since a real sink would use separate storage.
 
-Under open-loop load without group commit, every strategy had a hard capacity limit, 50 workflows per second for \strat{retry} and 25 for step tracking (\E{12}). Past that limit, completions fell as the offered rate rose: at 800 requests per second \strat{retry} completed only 5 workflows per second. The disk kept doing about 370--400 writes per second, but spread them across about 1,600 started and unfinished workflows (\E{14}). Admitting at most 4 workflows at a time kept completions at capacity at every rate. With group commit, no limit was reached up to 102,400 requests per second (\E{18}), and step tracking's cost appeared as about 3$\times$ the median latency of \strat{retry} rather than as lost throughput. For performance, batching and admission control mattered more than the choice of recovery mechanism; neither affects correctness.
+Under open-loop load without group commit, every strategy had a hard capacity limit, 50 workflows per second for \strat{retry} and 25 for step tracking (\E{12}). Past that limit, completions fell as the offered rate rose: at 800 requests per second \strat{retry} completed only 5 workflows per second. The disk kept doing about 370--400 writes per second, but spread them across about 1,600 started and unfinished workflows (\E{14}). Admitting at most 4 workflows at a time kept completions at capacity at every rate.
+
+\begin{table}[t]
+\caption{Sustained open-loop load with group commit (\E{18b}): 4-step workflows, fsync on, in-process sink with no added effect delay, 10\,s of Poisson arrivals, then every request is allowed to finish. Medians of three seeds. ``Done/s'' counts completions while arrivals continue; ``drain'' is the time from the last arrival to the last completion; ``in flight'' is the peak number of unfinished workflows; p99 is for requests that arrived in the first and in the last second.}
+\label{tab:sustained}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Strategy & Offered/s & Done/s & Drain & In flight & p99, first $\to$ last s \\
+\midrule
+\strat{retry} & 25,600 & 25,540 & 22\,ms & 793 & 35 $\to$ 25\,ms \\
+\strat{steps} & 25,600 & 25,406 & 69\,ms & 2,634 & 98 $\to$ 81\,ms \\
+\strat{steps-idem-cas} & 25,600 & 25,416 & 65\,ms & 3,141 & 106 $\to$ 84\,ms \\
+\strat{retry} & 102,400 & 102,211 & 17\,ms & 5,274 & 37 $\to$ 49\,ms \\
+\strat{steps} & 102,400 & 101,745 & 48\,ms & 21,916 & 130 $\to$ 224\,ms \\
+\strat{steps-idem-cas} & 102,400 & 97,994 & 219\,ms & 57,757 & 460 $\to$ 638\,ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Group commit removes this limit for the rates we tested, but short bursts overstate what is sustainable. In 2-second bursts at up to 102,400 requests per second, every request completed within a 1-second drain (\E{18}), yet a burst can be absorbed during the drain without the system keeping up. We therefore ran 10\,s of arrivals and waited for every request to finish (\E{18b}, \cref{tab:sustained}). At 25,600 requests per second all three strategies kept up: completions matched arrivals, the backlog drained within about one workflow's latency, and tail latency did not grow during the run. At 102,400 requests per second \strat{retry} still kept up comfortably, and \strat{steps} completed 99.4\% of the offered rate while its tail latency rose from 130 to 224\,ms, so it was near its limit. \strat{steps-idem-cas} completed about 96\% of the offered rate, held about 58,000 workflows in flight, and its tail latency was still rising when arrivals stopped. Its sustainable rate on this machine therefore lies between 25,600 and 102,400 workflows per second. These runs are CPU-bound, because the effects have no delay and there is no network hop, so the absolute rates are an upper bound for the prototype rather than an estimate for a deployment. The ordering is what matters: under saturation, the extra work of the keys and the conditional commit appears as lost throughput. Below saturation it appears only as latency; median latency with group commit was about 3$\times$ \strat{retry}'s for every step-tracking strategy because of the sequential writes. For throughput, batching and admission control mattered more than the choice of recovery mechanism; neither affects correctness.
 
 % ======================================================================
 \section{Discussion}
 \label{sec:discussion}
 
-\paragraph{Relation to durable execution engines.} Our \strat{steps} strategy plays the role of an engine that records each activity's completion: it gives at-least-once effects, as Durable Functions and Temporal document~\cite{msft2026durabletask,temporal2026activity}. The obligations those systems place on developers correspond to our conditions: stable keys and atomic service-side deduplication (condition 1), and the warning that a check-then-write does not stop concurrent duplicates (condition 3). Our results quantify what happens when an obligation is not met, and make explicit one that the guidance quoted above does not state: the service must keep keys for as long as a retry can still arrive (condition 2).
+\paragraph{Relation to durable execution engines.} Our \strat{steps} strategy plays the role of an engine that records each activity's completion: it gives at-least-once effects, as Durable Functions and Temporal document~\cite{msft2026durabletask,temporal2026activity}. The obligations those systems place on developers, stable keys and atomic service-side deduplication, correspond to our first assumption, and our results quantify what happens when it is not met. Two further requirements emerged from our experiments. The service must keep keys for as long as any replay can still arrive. And the engine's own progress record must not advance twice for one step when executions overlap. In our counter-based representation, that required a conditional progress commit; other representations or per-workflow serialization would discharge it differently.
 
-\paragraph{Lessons.} First, choose the mechanism by failure. Request deduplication helps only with lost replies and repeated requests, and step tracking never gives exactly-once effects on its own. Second, the length of the uncertain window is the length of the effect call, so a slow external service makes duplicates under at-least-once execution far more likely. Third, exactly-once needs three things together: keys recorded atomically by the sink, a key retention period longer than any client's retry horizon, and fencing of the progress record against overlapping executions.
+\paragraph{Lessons.} First, choose the mechanism by failure. Request deduplication helps only with lost replies and repeated requests, and step tracking never gives exactly-once effects on its own. Second, when an accepted effect keeps running after its caller dies, as in our implementation, the vulnerable interval spans most of the effect call and the progress commit. Slow external services then make duplicates under at-least-once execution far more likely. Third, avoiding both duplicates and lost effects needed three things together: keys recorded atomically by the sink, key retention longer than any possible replay, and a progress record that overlapping executions cannot advance twice.
 
-\paragraph{Threats to validity.} All measurements come from one laptop with macOS's \texttt{F\_FULLFSYNC}, and part of the concurrency overhead in \cref{fig:costs}b is specific to two logs on one disk; we did not test Linux. The effect is a synthetic counter increment, and steps are deterministic. Several experiments use simulated crashes, which agreed with real ones wherever we compared them (\E{5}). \E{6}, \E{15} and \E{19} depend on OS timing and do not reproduce exactly. Two cross-strategy comparisons, \E{4} and \E{11}, were not interleaved, so we report ratios from the interleaved repeats (\E{7}, \E{13}). The open-loop runs are short (2\,s of arrivals per point). The retention study is simulated, with time in ticks and an assumed delay distribution. Power loss and torn writes are outside the failure model.
+\paragraph{Threats to validity.} All measurements come from one laptop with macOS's \texttt{F\_FULLFSYNC}, and part of the concurrency overhead in \cref{fig:costs}b is specific to two logs on one disk; we did not test Linux. The effect is a synthetic counter increment, and steps are deterministic. Several experiments use simulated crashes, which agreed with real ones wherever we compared them (\E{5}). The duplicate rates under real kills depend on our sink completing accepted operations. \E{6}, \E{15}, \E{18b} and \E{19} depend on OS timing and do not reproduce exactly. Two cross-strategy comparisons, \E{4} and \E{11}, were not interleaved, so we report ratios from the interleaved repeats (\E{7}, \E{13}). The open-loop runs are short (2 or 10\,s of arrivals) and CPU-bound at high rates. The retention study is simulated, with time in ticks and an assumed delay distribution. The safety argument of \cref{sec:conditions} is informal. Power loss and torn writes are outside the failure model.
 
 % ======================================================================
 \section{Conclusion}
 
-Which recovery mechanism is enough depends on the failure, and none of the engine-side mechanisms is enough alone. Retries cover only crashes before the first effect, and request deduplication only lost replies and repeated requests. Durable step tracking shrinks the uncertain window to one step but leaves it as long as the effect call. Exactly-once effects held in every experiment only when the sink recorded a per-step idempotency key atomically with the effect, kept it for as long as a retry could arrive, and the engine fenced its progress record with a conditional commit. The protection costs about twice the durable writes, a few percent for the keys, and restart time that grows until the log is truncated, at which point the retention problem moves to the sink. Future work could repeat the performance experiments on Linux with separate storage for the two logs, use a real external service with non-deterministic steps, and add load shedding to bound latency past capacity.
+Which recovery mechanism is enough depends on the failure, and none of the engine-side mechanisms is enough alone. Retries cover only crashes before the first effect, and request deduplication only lost replies and repeated requests. Durable step tracking shrinks the uncertain window to one step but, in our execution model, leaves it spanning most of the effect call. No correctness violation was observed in any evaluated scenario once the sink recorded a per-step idempotency key atomically with the effect and kept it for as long as a replay could arrive, and once the engine's counter-based progress record was guarded by a conditional progress commit. An invariant argument explains why, under the stated assumptions. The protection costs about twice the durable writes, a few percent for the keys, lower sustainable throughput at saturation, and restart time that grows until the log is truncated, at which point the retention problem moves to the sink. Future work could repeat the performance experiments on Linux with separate storage for the two logs, use a real external service with non-deterministic steps, and add load shedding to bound latency past capacity.
 
 \begin{acks}
-I thank my advisor, Konstantinos Kallas, for advising this project and approving its proposal. This project was carried out with extensive help from an AI assistant (Claude, Anthropic), which wrote most of the prototype code, ran the experiments and drafted this report under my direction. I reviewed the results and am responsible for the content. The code, raw results, traces and a script that reproduces every experiment are in the project repository, \url{https://github.com/Francois-Wang/workflow-fault-tolerance}.
+I thank my advisor, Konstantinos Kallas, for advising this project and approving its proposal.
 \end{acks}
 
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{refs}
+
+% ======================================================================
+\appendix
+\section{Experiment Index}
+\label{app:experiments}
+
+\cref{tab:experiments} lists every experiment. Each is run with \texttt{go run . \textit{command}} from the repository root (commit \repocommit{}), and writes its raw data to the listed file under \texttt{results/}; \texttt{reproduce.sh} runs all of them. Repository: \url{https://github.com/Francois-Wang/workflow-fault-tolerance}.
+
+\begin{table*}[t]
+\caption{Experiment index. Strategies: R \strat{retry}, D \strat{dedup}, S \strat{steps}, C \strat{steps-commit-first}, K \strat{steps-idem}, K$^{+}$ \strat{steps-idem-cas}, K$_{s}$ a sink that writes the key in a separate record. ``Sim.'': simulated crash in one process; ``real'': separate server (and sink) processes killed with \texttt{SIGKILL}. ``wf'': workflows.}
+\label{tab:experiments}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}L{0.7cm}L{2.4cm}L{1.35cm}L{2.15cm}L{3.0cm}L{2.65cm}L{1.35cm}L{2.5cm}@{}}
+\toprule
+Exp. & Purpose & Strategies & Steps; load & Crash mode; durability & Seeds, repetitions, sample & Command & Result file \\
+\midrule
+\E{1} & one failure at each point & R D S C K & 3; 1 client & sim.; in-memory logs & deterministic; 17 runs per strategy & \texttt{matrix} & \texttt{failure\_matrix.csv}, \texttt{traces/} \\
+\E{2} & random faults at points & R D S C K & 4; sequential & sim.; in-memory & $p \in \{0.02, 0.1\}$; seeds 1--5 $\times$ 2,000 wf & \texttt{random} & \texttt{random\_faults.csv} \\
+\E{3} & recovery time & R D S C K & 2--16; 1 client & sim., crash at last step; 1\,ms effect & 15 runs per point & \texttt{recovery} & \texttt{recovery.csv} \\
+\E{4} & failure-free cost & R D S C K & 2--8; 1 and 8 clients & none; files, fsync on and off & 1 run per point (3\,s / 0.5\,s) & \texttt{perf} & \texttt{perf.csv} \\
+\E{5} & \E{1} with real kills & R D S C K & 3; 1 client & real, self-\texttt{SIGKILL}; fsync on & deterministic; 85 runs, 70 kills & \texttt{realmatrix} & \texttt{real\_matrix.csv}, \texttt{traces-real/} \\
+\E{6} & kills at random times & R D S C K & 6; 8 clients $\times$ 60 wf & real, external kill every 20--60\,ms; fsync off; 2\,ms effect & 8 kill seeds; 3,840 wf per strategy & \texttt{realkill} & \texttt{real\_kill.csv} \\
+\E{7} & repeated failure-free cost & R D S C K & 2--8; 1 client & none; files, fsync on and off & 5 interleaved runs (1\,s / 0.3\,s) & \texttt{perfrep} & \texttt{perf\_repeated.csv} \\
+\E{8} & restart time vs.\ log size & R D S & 4; --- & real restart; preloaded log; fsync off & 7 starts per size; 0--300k wf in log & \texttt{realreplay} & \texttt{restart\_vs\_log.csv} \\
+\E{9} & sink crashes & R D S C K K$_{s}$ & 3; 1 client & real sink, self-kill at 3 points $\times$ 3 steps & deterministic; 54 runs & \texttt{sinkcrash} & \texttt{sink\_crash.csv}, \texttt{traces-sink/} \\
+\E{10} & checkpoint and truncation at startup & D S (K) & 4 (3); --- & real restart; preloaded log & 7 starts per point & \texttt{checkpoint} & \texttt{checkpoint.csv} \\
+\E{11} & group commit & R D S K & 4; 1, 8, 32 clients & none; fsync on; per-write vs.\ group & 3 $\times$ 1\,s; strategies not interleaved & \texttt{groupcommit} & \texttt{group\_commit.csv} \\
+\E{12} & request-rate sweep & R D S K & 4; open loop 25--800/s & none; fsync on; per-write and group & seeds 1--3; 2\,s arrivals + 1\,s drain & \texttt{openloop} & \texttt{open\_loop.csv} \\
+\E{13} & latency breakdown; fsync interference & R D S & 4; 1 and 32 clients & none; fsync on; group & 5 interleaved $\times$ 1\,s; file tests 3--5 $\times$ 2\,s & \texttt{gcdiag}, \texttt{alternation} & \texttt{gc\_diag.csv}, \texttt{fsync\_*.csv} \\
+\E{14} & overload and admission & R S & 4; open loop 25--800/s & none; fsync on; per-write; limit none or 4 & seeds 1--3; 2\,s arrivals + 1\,s drain & \texttt{overload} & \texttt{overload\_diag.csv} \\
+\E{15} & server and sink killed & R D S C K K$_{s}$ & 6; 8 clients $\times$ 60 wf & real, both killed every 20--60\,ms; fsync off; 2\,ms effect & seeds 1--5; 2,400 wf per strategy & \texttt{bothcrash} & \texttt{both\_crash.csv} \\
+\E{16} & key retention window & K & 4; sequential & sim., time in ticks & seeds 1--3 $\times$ 20,000 wf & \texttt{retention} & \texttt{retention.csv} \\
+\E{17} & checkpointing while running & S & 4; 32 clients & none; fsync on; group; 100k wf preloaded & 4 modes $\times$ 3 interleaved $\times$ 5\,s & \texttt{periodic} & \texttt{periodic\_checkpoint.csv} \\
+\E{18} & high rates, bursts & R S K & 4; open loop 800--102,400/s & none; fsync on; group; no effect delay & seeds 1--3; 2\,s arrivals + 1\,s drain & \texttt{highrate} & \texttt{high\_rate.csv} \\
+\E{18b} & high rates, sustained & R S K$^{+}$ & 4; open loop 25,600 and 102,400/s & none; fsync on; group; no effect delay & seeds 1--3, interleaved; 10\,s arrivals, full drain & \texttt{sustained} & \texttt{sustained\_rate.csv} \\
+\E{19} & overlapping executions & R D S C K K$^{+}$ & 4; 2 executors per wf & sim., crash $p = 0.1$ per point; 2\,ms effect & 3 scenarios $\times$ 20 runs; seeds 1--3 $\times$ 1,000 wf & \texttt{overlap} & \texttt{overlap\_*.csv} \\
+\bottomrule
+\end{tabular}
+\end{table*}
 
 \end{document}
