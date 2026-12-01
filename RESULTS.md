@@ -491,10 +491,28 @@ Experiment 12 found no capacity limit with group commit up to 800 wf/s. Here the
 
 Rows for 3,200, 25,600 and 51,200 wf/s are in the full table and fall between these.
 
-- **No capacity limit was reached.** At 102,400 wf/s, about 205,000 requests per run, every request in every seed completed, and median latency rose only a few milliseconds. With group commit, one fsync covers a batch of whatever has queued up during the previous fsync, so the cost per workflow falls as load rises. Latency is set by the number of fsyncs a workflow waits for in sequence (4 for `retry`, 8 for step tracking), not by the rate.
+- **No capacity limit was reached within 2-second bursts** (experiment 18b checks sustained load). At 102,400 wf/s, about 205,000 requests per run, every request in every seed completed, and median latency rose only a few milliseconds. With group commit, one fsync covers a batch of whatever has queued up during the previous fsync, so the cost per workflow falls as load rises. Latency is set by the number of fsyncs a workflow waits for in sequence (4 for `retry`, 8 for step tracking), not by the rate.
 - **The 1,500 wf/s ceiling in experiment 11 was a property of the test, not the system.** A closed loop with 32 clients can never exceed 32 ÷ latency workflows per second, which with about 20 ms latency is about 1,600.
 - I stopped at 102,400 wf/s. Beyond that the limit would be CPU and the load generator, not durable writes, which would no longer tell us anything about the recovery mechanisms. These workflows are tiny in-memory operations with no network hop, so the figure is an upper bound for this prototype, not an estimate for a real deployment.
 - Step tracking's cost under group commit is latency, not throughput: its median latency is about 3× `retry`'s at every rate, the same sequence-of-waits effect explained in experiment 13. `steps-idem` stays within a few milliseconds of `steps` at the median; its p99 is higher in some rows (up to 150 ms against 112 ms), with only three seeds per cell.
+
+### Experiment 18b: is the rate sustained?
+
+Experiment 18's arrivals last only 2 s, so a burst could be absorbed during the 1 s drain without the system keeping up. Here arrivals last 10 s (Poisson, seeds 1–3, strategies interleaved, garbage collection forced between runs), and the run waits for every request to finish. It records completions while arrivals are still coming, the drain time after they stop, the number of workflows in flight (sampled every 50 ms), and latency for requests that arrived in the first and in the last second. Group commit, fsync on, 4 steps, in-process sink with no added effect delay. Medians over seeds. Source: [results/sustained_rate.csv](results/sustained_rate.csv), [results/sustained_rate.md](results/sustained_rate.md).
+
+| strategy | offered wf/s | completed per s during arrivals | drain after arrivals stop | max in flight | p50 | p99 | p99, first second | p99, last second |
+|---|---|---|---|---|---|---|---|---|
+| retry | 25,600 | 25,540 | 22 ms | 793 | 22.6 ms | 29.5 ms | 34.6 ms | 25.0 ms |
+| retry | 102,400 | 102,211 | 17 ms | 5,274 | 23.5 ms | 43.6 ms | 37.2 ms | 49.0 ms |
+| steps | 25,600 | 25,406 | 69 ms | 2,634 | 72.0 ms | 93.0 ms | 98.1 ms | 81.3 ms |
+| steps | 102,400 | 101,745 | 48 ms | 21,916 | 72.7 ms | 221.1 ms | 129.7 ms | 224.2 ms |
+| steps-idem-cas | 25,600 | 25,416 | 65 ms | 3,141 | 72.0 ms | 105.1 ms | 105.7 ms | 83.6 ms |
+| steps-idem-cas | 102,400 | 97,994 | 219 ms | 57,757 | 187.4 ms | 600.6 ms | 459.7 ms | 637.8 ms |
+
+- At 25,600 wf/s all three strategies keep up: completions match arrivals, the backlog drains within about one workflow's latency, and tail latency does not grow during the run.
+- At 102,400 wf/s, `retry` still keeps up comfortably. `steps` completes 99.4% of the offered rate while arrivals continue and drains quickly, but its p99 rises from about 130 ms to about 220 ms over the run, so it is close to its limit.
+- `steps-idem-cas` at 102,400 wf/s completes about 96% of the offered rate while arrivals continue, holds about 58,000 workflows in flight and has a p99 that is still rising at the end of the run. It is past its sustainable rate on this machine, which therefore lies between 25,600 and 102,400 wf/s. The extra CPU work of the key lookups and the conditional commit, invisible at lower load, matters here because the run is CPU-bound: there is no effect delay and no network hop.
+- Experiment 18's "no limit reached up to 102,400 wf/s" therefore holds for 2-second bursts only. For sustained load the figure is 102,400 wf/s for `retry` and approximately that for `steps`; for `steps-idem-cas` it is lower.
 
 ## Experiment 19: overlapping executions of the same workflow
 

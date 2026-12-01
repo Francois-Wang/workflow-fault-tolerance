@@ -60,6 +60,6 @@ go test ./...
 ./reproduce.sh
 ```
 
-`reproduce.sh` takes about 40 minutes and overwrites the committed results. To run one experiment, use `go run . <name>`, where the name is one of `matrix random recovery perf realmatrix realkill realreplay sinkcrash checkpoint perfrep groupcommit openloop gcdiag alternation overload bothcrash retention periodic highrate overlap`. Groups: `all` (1–4), `real` (5, 6, 8, 9, 10), `perfrep` (7), `load` (11, 12), `diag` (13, 14), `followups` (15–19).
+`reproduce.sh` takes about 40 minutes and overwrites the committed results. To run one experiment, use `go run . <name>`, where the name is one of `matrix random recovery perf realmatrix realkill realreplay sinkcrash checkpoint perfrep groupcommit openloop gcdiag alternation overload bothcrash retention periodic highrate sustained overlap`. Groups: `all` (1–4), `real` (5, 6, 8, 9, 10), `perfrep` (7), `load` (11, 12), `diag` (13, 14), `followups` (15–19, including 18b).
 
 Correctness results of experiments 1, 2, 5, 9 and 16 are deterministic and reproduce exactly. Experiments 6, 15 and 19 depend on OS timing, and all timing numbers depend on the machine and on other activity on it.

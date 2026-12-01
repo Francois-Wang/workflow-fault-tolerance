@@ -8,9 +8,12 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -375,6 +378,132 @@ func highRate() {
 			s, _, _ := med(sp)
 			c, _, _ := med(ach)
 			fmt.Printf("| %s | %d | %.0f | %.0f%% | %.0f | %.1f | %.1f |\n", st, rate, s, fmin*100, c, a, b)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- experiment 18b
+// Sustained high rate. Experiment 18's arrivals last only 2 s, so a burst
+// could finish during the drain period without the system keeping up. Here
+// arrivals last 10 s; the run records completions during the arrival window,
+// the drain time after arrivals stop, the number of workflows in flight
+// (sampled every 50 ms), and latency for requests arriving in the first and
+// the last second.
+func sustained() {
+	const n = 4
+	window := 10 * time.Second
+	strats := []Strategy{Retry, Steps, StepsIdemCAS}
+	rates := []int{25600, 102400}
+	out, err := os.Create("results/sustained_rate.csv")
+	must(err)
+	defer out.Close()
+	fmt.Fprintln(out, "strategy,offered_wf_per_s,seed,requests,sent_per_s,completed_during_arrivals_per_s,drain_ms,max_in_flight,p50_ms,p99_ms,max_ms,p99_first_second_ms,p99_last_second_ms")
+	type rec struct{ at, done time.Time }
+	type key struct {
+		st   Strategy
+		rate int
+	}
+	res := map[key][][]float64{}
+	for seed := int64(1); seed <= 3; seed++ {
+		for _, rate := range rates {
+			for k := range strats {
+				st := strats[(k+int(seed))%len(strats)]
+				runtime.GC()
+				debug.FreeOSMemory()
+				dir, err := os.MkdirTemp("", "wfsus")
+				must(err)
+				s := newSystem(st, n, dir, true, 0, false)
+				s.store.wal.group, s.sink.wal.group = true, true
+				rng := rand.New(rand.NewSource(seed))
+				var mu sync.Mutex
+				recs := make([]rec, 0, rate*11)
+				var started, finished atomic.Int64
+				var maxIn atomic.Int64
+				stop := make(chan struct{})
+				go func() {
+					for {
+						select {
+						case <-stop:
+							return
+						case <-time.After(50 * time.Millisecond):
+							if v := started.Load() - finished.Load(); v > maxIn.Load() {
+								maxIn.Store(v)
+							}
+						}
+					}
+				}()
+				var wg sync.WaitGroup
+				t0 := time.Now()
+				at, sent := t0, 0
+				for {
+					at = at.Add(time.Duration(rng.ExpFloat64() / float64(rate) * float64(time.Second)))
+					if at.Sub(t0) > window {
+						break
+					}
+					time.Sleep(time.Until(at))
+					sent++
+					started.Add(1)
+					wg.Add(1)
+					go func(k int, at time.Time) {
+						defer wg.Done()
+						runClient(s, nil, fmt.Sprintf("r-%d", k), nil, false, 1)
+						d := time.Now()
+						finished.Add(1)
+						mu.Lock()
+						recs = append(recs, rec{at, d})
+						mu.Unlock()
+					}(sent, at)
+				}
+				wg.Wait()
+				close(stop)
+				end := t0.Add(window)
+				var all, first, last []time.Duration
+				during, lastDone := 0, t0
+				for _, r := range recs {
+					l := r.done.Sub(r.at)
+					all = append(all, l)
+					if r.at.Sub(t0) < time.Second {
+						first = append(first, l)
+					}
+					if r.at.Sub(t0) >= window-time.Second {
+						last = append(last, l)
+					}
+					if r.done.Before(end) {
+						during++
+					}
+					if r.done.After(lastDone) {
+						lastDone = r.done
+					}
+				}
+				drain := lastDone.Sub(end)
+				if drain < 0 {
+					drain = 0
+				}
+				s.store.wal.f.Close()
+				s.sink.wal.f.Close()
+				os.RemoveAll(dir)
+				sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+				row := []float64{float64(sent) / window.Seconds(), float64(during) / window.Seconds(), float64(drain.Milliseconds()), float64(maxIn.Load()),
+					pct(all, 0.5) / 1000, pct(all, 0.99) / 1000, float64(all[len(all)-1].Microseconds()) / 1000, pct(first, 0.99) / 1000, pct(last, 0.99) / 1000}
+				fmt.Fprintf(out, "%s,%d,%d,%d,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%.1f\n", st, rate, seed, sent, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8])
+				res[key{st, rate}] = append(res[key{st, rate}], row)
+			}
+		}
+	}
+	fmt.Printf("\nsustained rate: group commit, fsync on, %d steps, in-process sink with no added effect delay, Poisson arrivals for %v, then wait for every request to finish; seeds 1-3, strategies interleaved, median over seeds\n", n, window)
+	fmt.Println("| strategy | offered wf/s | sent per s | completed per s during arrivals | drain after arrivals stop (ms) | max in flight | p50 ms | p99 ms | max ms | p99 ms, first second | p99 ms, last second |\n|---|---|---|---|---|---|---|---|---|---|---|")
+	for _, st := range strats {
+		for _, rate := range rates {
+			rows := res[key{st, rate}]
+			m := make([]float64, len(rows[0]))
+			for c := range m {
+				var col []float64
+				for _, r := range rows {
+					col = append(col, r[c])
+				}
+				m[c], _, _ = med(col)
+			}
+			fmt.Printf("| %s | %d | %.0f | %.0f | %.0f | %.0f | %.1f | %.1f | %.1f | %.1f | %.1f |\n", st, rate, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8])
 		}
 	}
 }

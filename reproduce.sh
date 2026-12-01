@@ -43,6 +43,7 @@ run bothcrash   both_crash.md
 run retention   retention.md
 run periodic    periodic_checkpoint.md
 run highrate    high_rate.md
+run sustained   sustained_rate.md
 run overlap     overlap.md
 
 python3 plots.py

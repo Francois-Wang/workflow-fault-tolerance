@@ -285,6 +285,9 @@ func main() {
 	if which == "followups" || which == "highrate" {
 		highRate()
 	}
+	if which == "followups" || which == "sustained" {
+		sustained()
+	}
 	if which == "diag" || which == "overload" {
 		overloadDiag()
 	}
