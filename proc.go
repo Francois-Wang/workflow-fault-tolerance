@@ -150,7 +150,7 @@ func newProc(strat Strategy, n int, fsync, trace bool, latency time.Duration) *P
 	dir, err := os.MkdirTemp("", "wf")
 	must(err)
 	p := &Proc{strat: strat, n: n, fsync: fsync, dir: dir,
-		sink: &Sink{idempotent: strat == StepsIdem, value: map[string]int{}, applied: map[string]int{},
+		sink: &Sink{idempotent: strat.usesKeys(), value: map[string]int{}, applied: map[string]int{},
 			attempts: map[string]int{}, keys: map[string]int{}, wal: newWAL("", false), latency: latency},
 		client: unixClient(dir+"/server.sock", false)}
 	if trace {

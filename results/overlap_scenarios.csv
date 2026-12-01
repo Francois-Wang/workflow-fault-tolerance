@@ -1,0 +1,19 @@
+scenario,strategy,repetitions,duplicate_effects,missing_effects,incorrect_responses,unrecovered,runs_with_violation,runs_with_progress_overrun
+"second request 0.5 ms after the first, no crash",retry,20,80,0,40,0,20,0
+"second request 0.5 ms after the first, no crash",dedup,20,80,0,40,0,20,0
+"second request 0.5 ms after the first, no crash",steps,20,80,0,40,0,20,20
+"second request 0.5 ms after the first, no crash",steps-commit-first,20,60,0,40,0,20,20
+"second request 0.5 ms after the first, no crash",steps-idem,20,0,0,0,0,0,20
+"second request 0.5 ms after the first, no crash",steps-idem-cas,20,0,0,0,0,0,0
+"second request 5 ms after the first (during step 2), no crash",retry,20,80,0,40,0,20,0
+"second request 5 ms after the first (during step 2), no crash",dedup,20,80,0,40,0,20,0
+"second request 5 ms after the first (during step 2), no crash",steps,20,40,0,40,0,20,20
+"second request 5 ms after the first (during step 2), no crash",steps-commit-first,20,20,0,21,0,20,20
+"second request 5 ms after the first (during step 2), no crash",steps-idem,20,0,0,0,0,0,20
+"second request 5 ms after the first (during step 2), no crash",steps-idem-cas,20,0,0,0,0,0,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",retry,20,40,0,20,0,20,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",dedup,20,40,0,20,0,20,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",steps,20,20,20,20,0,20,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",steps-commit-first,20,0,20,20,0,20,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",steps-idem,20,0,20,20,0,20,0
+"second request 0.5 ms after the first; both crash right after committing step 0; client retries",steps-idem-cas,20,0,0,0,0,0,0

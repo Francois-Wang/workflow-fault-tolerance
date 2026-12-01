@@ -270,6 +270,9 @@ func main() {
 	if which == "diag" || which == "alternation" {
 		fsyncAlternation()
 	}
+	if which == "followups" || which == "overlap" {
+		overlap()
+	}
 	if which == "followups" || which == "bothcrash" {
 		bothCrash()
 	}

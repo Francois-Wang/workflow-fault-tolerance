@@ -17,14 +17,19 @@
 | `steps` | one record per step, written **after** that step's effect | resume at first unrecorded step | no |
 | `steps-commit-first` | one record per step, written **before** that step's effect | resume at first unrecorded step | no |
 | `steps-idem` (the improvement) | same as `steps` | same as `steps`; each effect carries the key `<workflow ID>/<step>` | **yes** |
+| `steps-idem-cas` (refinement, experiment 19) | same as `steps` | same as `steps-idem`, but step `i` is recorded only if exactly `i` steps are recorded; on a conflict the executor continues from the recorded progress | **yes** |
 
 `steps-commit-first` is a control: it shows that reordering commit and effect does not close the window, it only changes a duplicate into a missing effect.
 
-In `steps-idem` the sink checks and records the key in the same atomic operation as the effect. That atomicity is inside the sink. The effect and the engine's progress commit remain separate.
+In `steps-idem` and `steps-idem-cas` the sink checks and records the key in the same atomic operation as the effect. That atomicity is inside the sink. The effect and the engine's progress commit remain separate in every strategy.
 
 ## Failure model
 
-Crash-stop of the executor with restart; durable state in the progress store and sink survives; no corruption, no Byzantine behaviour; the sink and progress store do not fail. Faults are injected at named points:
+**Base model (experiments 1–8, 10–14, 16–18).** Crash-stop of the executor with restart; durable state in the progress store and sink survives; no corruption, no Byzantine behaviour; the sink and the progress store do not fail; at most one executor runs a given workflow at a time.
+
+**Extensions.** The sink also crashes and restarts (experiments 9 and 15); the server and the sink crash in the same run (experiment 15); two executors run the same workflow at once because a repeated request arrives while the first is still running (experiment 19). Power loss, disk corruption and network partitions are out of scope in every experiment.
+
+Server faults are injected at named points:
 
 | Point | Meaning |
 |---|---|
@@ -34,7 +39,13 @@ Crash-stop of the executor with restart; durable state in the progress store and
 | `reply_lost` | server finishes without crashing; the reply is dropped |
 | `dup_request` | client resends the same ID after receiving a reply |
 
-Two schedule types, both replayable: **deterministic** (fire once at one named point) and **random** (each point fails with probability `p`, drawn from a generator seeded by `hash(seed, workflow ID)`, so the outcome does not depend on thread interleaving).
+Sink fault points (experiment 9): `sink_before_apply`, `sink_between_effect_and_key` (only in a sink that writes the key as a separate record) and `sink_after_apply` (effect logged, reply not sent).
+
+Three schedule types:
+
+- **Deterministic**: fire once at one named point. Exactly replayable.
+- **Random by point**: each point fails with probability `p`, drawn from a generator seeded by `hash(seed, workflow ID)`, so the outcome does not depend on thread interleaving. Exactly replayable.
+- **Random in time** (experiments 6, 15 and 19): `SIGKILL` sent at seeded random intervals, or a second executor started at a seeded random offset. The schedule is seeded, but where it lands depends on OS timing, so counts vary slightly between runs.
 
 ## Correctness oracle
 
@@ -49,23 +60,37 @@ Invariants a correct strategy must satisfy under the failure model: no duplicate
 
 ## Measurements
 
-- Correctness by failure point (experiment 1) and under random faults with seeds 1–5 (experiment 2).
-- The same failure-point matrix against a real server process killed with `SIGKILL` (experiment 5), and asynchronous external kills with concurrent clients (experiment 6).
-- Restart time against log size (experiment 8) and with checkpointing (experiment 10); sink crashes (experiment 9).
-- Throughput and latency with group commit (experiment 11) and under an open-loop request-rate sweep (experiment 12).
-- Server and sink crashing together (experiment 15), key retention (16), checkpointing while running (17), and request rates up to 102,400 wf/s with group commit (18).
-- Diagnostics (experiments 13–14): each log records time spent in fsync, records per fsync and the time callers wait inside a commit; the open-loop run is repeated with an admission limit on workflows in progress.
-- Recovery: time from first failure to a completed reply, and effect attempts beyond the required `n` (experiment 3).
-- Steady-state cost without failures: throughput, p50/p99 latency, progress-store writes and bytes per workflow, sink bytes per workflow (experiment 4), with repeated interleaved runs (experiment 7).
+| Experiment | What it measures |
+|---|---|
+| 1 | Correctness at every named failure point, one failure per run |
+| 2 | Correctness under random faults at every point, seeds 1–5 |
+| 3 | Recovery time and re-executed effects after a crash at the last step |
+| 4 | Failure-free throughput, p50/p99 latency, durable writes and bytes per workflow |
+| 5 | Experiment 1 repeated with a real server process killed by `SIGKILL` |
+| 6 | Server `SIGKILL`ed from outside at random times, concurrent clients, recovery time |
+| 7 | Experiment 4 repeated 5 times with strategies interleaved |
+| 8 | Server restart time against progress-log size |
+| 9 | Sink process killed inside one effect |
+| 10 | Checkpointing and truncation at startup; what truncation forgets |
+| 11 | Group commit |
+| 12 | Open-loop request-rate sweep |
+| 13 | Why step tracking gains less from group commit (fsync timing, batch size, commit waits) |
+| 14 | Why completions fall past capacity (admission limit, writes per second) |
+| 15 | Server and sink killed at independent random times |
+| 16 | Sink key retention window against retry and repeat delays (simulated) |
+| 17 | Checkpointing while running |
+| 18 | Open-loop rates up to 102,400 wf/s with group commit |
+| 19 | Overlapping executions of the same workflow, and the conditional step commit |
 
 ## Simplifications to be aware of
 
-- The harness has two crash modes that run the same engine code. **Simulated** (experiments 1–4): the executor's stack is unwound in-process and its state discarded; the "durable" logs live in memory outside the executor, except in the performance experiment, which writes real files. One crash aborts one workflow. **Real process** (experiments 5, 6, 8, 9 and 10): the server is a separate OS process with its progress log on disk, rebuilt by log replay at startup; a crash is `SIGKILL`, either self-sent at a named fault point or sent by the harness at arbitrary times, and it aborts every in-flight workflow. The sink lives in the harness process and is reached over a Unix socket.
+- The harness has two crash modes that run the same engine code. **Simulated** (experiments 1–4): the executor's stack is unwound in-process and its state discarded; the "durable" logs live in memory outside the executor, except in the performance experiment, which writes real files. One crash aborts one workflow. **Real process** (experiments 5, 6, 8, 9, 10 and 15): the server is a separate OS process with its progress log on disk, rebuilt by log replay at startup; a crash is `SIGKILL`, either self-sent at a named fault point or sent by the harness at arbitrary times, and it aborts every in-flight workflow. The sink is reached over a Unix socket; it lives in the harness process, except in experiments 9 and 15, where it is its own process with its own on-disk log.
 - `SIGKILL` models a process crash, not power loss: data already written to the log file survives even without fsync.
-- **Sink failures** (experiment 9): the sink can also run as its own OS process with an on-disk log and kill itself at `sink_before_apply`, `sink_between_effect_and_key` (only in a sink that writes the key as a separate record) or `sink_after_apply` (effect logged, reply not sent). The server retries an effect call until the sink answers, reusing the same idempotency key where the strategy has one. The sink acknowledges an effect only after its log record is written.
+- **Sink failures** (experiments 9 and 15): when the sink is down, the server retries an effect call until the sink answers, reusing the same idempotency key where the strategy has one. The sink acknowledges an effect only after its log record is written.
 - **Checkpointing** (experiments 10 and 17): optionally, the server rewrites its progress log as one record per completed workflow plus the step records of unfinished ones (temp file, fsync, atomic rename), and can keep only the most recently completed workflows. It can do this at startup or every N commits while running; a running checkpoint waits for in-flight commits and blocks new ones until it finishes.
 - **Key retention** (experiment 16): optionally, the sink forgets a key after a fixed window, measured in simulated ticks.
 - **Both processes crashing** (experiment 15): the server and the sink are killed from outside at independent random times.
-- **Group commit** (experiments 11–12): optionally, concurrent writers to a log share one write and one fsync; each writer returns only after the fsync covering its record. Durability per record is unchanged.
+- **Group commit** (experiments 11–13, 17 and 18): optionally, concurrent writers to a log share one write and one fsync; each writer returns only after the fsync covering its record. Durability per record is unchanged.
 - By default each durable write takes the log's lock and does its own fsync, so throughput does not scale with concurrency when fsync is on; group commit is an option.
-- Load is closed-loop (fixed number of clients) except in experiment 12, which uses open-loop Poisson arrivals at a fixed rate.
+- Load is closed-loop (fixed number of clients) except in experiments 12, 14 and 18, which use open-loop Poisson arrivals at a fixed rate.
+- Retry budgets: 10 attempts per workflow in experiments 1, 5 and 9; 100 in experiment 2; 500 in experiments 6 and 15; 20 after the overlapping attempts in experiment 19. No run exhausted its budget.

@@ -1,6 +1,6 @@
 # Results: which recovery mechanism is sufficient for which failure?
 
-All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17 by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7) `go run . load` (experiments 11 and 12), `go run . diag` (experiments 13 and 14) and `go run . followups` (experiments 15–18). Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5, 9 and 16 are deterministic; experiments 6 and 15 and all timing numbers depend on the machine and the run. The [Conclusions](#conclusions) section answers the research question.
+All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17, and experiment 19 on 2026-11-30, by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7), `go run . load` (experiments 11 and 12), `go run . diag` (experiments 13 and 14) and `go run . followups` (experiments 15–19). [reproduce.sh](reproduce.sh) runs all of them and writes every file in `results/`. Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5, 9 and 16 are deterministic; experiments 6, 15 and 19 and all timing numbers depend on the machine and the run. The [Conclusions](#conclusions) section answers the research question.
 
 ## Summary
 
@@ -10,9 +10,10 @@ All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026
 | `dedup` | lost reply, repeated request, crash after the response record is saved | any crash between the first effect and the response record: the whole workflow reruns | 1 progress write |
 | `steps` | everything above, plus any crash that falls after a step's commit and before the next effect | a crash between a step's effect and its commit: that one effect is applied twice | `n` progress writes |
 | `steps-commit-first` (control) | — | a crash between a step's commit and its effect: that effect never happens, and the workflow still reports completion; a sink crash after applying an effect brings duplicates back (experiment 15) | `n` progress writes |
-| `steps-idem` (improvement) | every injected failure in the model, including real `SIGKILL` of the server, of the sink, and of both at once | a sink that records the key separately from the effect (experiments 9, 15); a retry or repeated request arriving after the sink has forgotten the key (experiments 10, 16) | `n` progress writes, plus one stored key per effect at the sink; 4–5% throughput without fsync, up to about 10% with fsync on short workflows |
+| `steps-idem` (improvement) | every injected failure with one executor per workflow at a time, including real `SIGKILL` of the server, of the sink, and of both at once | two executions of the same workflow overlapping and then crashing: the progress record overcounts and a step is skipped (experiment 19); a sink that records the key separately from the effect (experiments 9, 15); a retry or repeated request arriving after the sink has forgotten the key (experiments 10, 16) | `n` progress writes, plus one stored key per effect at the sink; 4–5% throughput without fsync, up to about 10% with fsync on short workflows |
+| `steps-idem-cas` (refinement) | everything `steps-idem` covers, plus overlapping executions of the same workflow (experiment 19) | the sink-side limits of `steps-idem` still apply | same writes as `steps-idem`; throughput not measured separately |
 
-The main result: **durable step tracking narrows the duplicate window from "the whole workflow" to "one step", but cannot close it.** Changing the order of commit and effect does not close it either; it turns the duplicate into a silently missing effect. The window closes only when the sink itself recognises a replayed step, here through a per-step idempotency key that the sink records atomically with the effect. That moves the atomic commit the problem needs from across two systems (engine progress and external effect) to inside one (the sink), and it moves the unbounded state from the engine's log to the sink's key table.
+The main result: **durable step tracking narrows the duplicate window from "the whole workflow" to "one step", but cannot close it.** Changing the order of commit and effect does not close it either; it turns the duplicate into a silently missing effect. The window closes only when the sink itself recognises a replayed step, here through a per-step idempotency key that the sink records atomically with the effect. That moves the atomic commit the problem needs from across two systems (engine progress and external effect) to inside one (the sink), and it moves the unbounded state from the engine's log to the sink's key table. Keys alone are still not enough when two executions of the same workflow overlap: both record the same step and the progress record overcounts. A conditional step commit is also needed (experiment 19).
 
 ## Experiment 1: one failure, every failure point
 
@@ -283,9 +284,9 @@ Full table, including 10,000 workflows: [results/checkpoint.md](results/checkpoi
 | steps | **3 duplicate effects, 1 incorrect response** | ok |
 | steps-idem | ok | ok |
 
-A late repeated request for a forgotten workflow looks brand new to `dedup` and `steps`, so the whole workflow runs again. `steps-idem` survives only because **the sink still remembers the keys**: in this prototype the sink's key table never expires. So truncating the engine's log does not remove the unbounded state; with idempotency keys it moves to the sink. A real system has to choose a retention window and accept that requests repeated after that window can duplicate effects. This is a liveness-versus-storage trade-off, not something any of the mechanisms here eliminates.
+A late repeated request for a forgotten workflow looks brand new to `dedup` and `steps`, so the whole workflow runs again. `steps-idem` survives only because **the sink still remembers the keys**: in this run the sink's key table never expires. So truncating the engine's log does not remove the unbounded state; with idempotency keys it moves to the sink. A real system has to choose a retention window and accept that requests repeated after that window can duplicate effects. This is a correctness-versus-storage trade-off, not something any of the mechanisms here eliminates. Experiment 16 measures it.
 
-The checkpoint is taken only at startup, not periodically while running, and old workflows are chosen by completion order. A periodic checkpoint would bound the log during long runs as well; I did not implement it.
+Here the checkpoint is taken only at startup, and old workflows are chosen by completion order. Experiment 17 checkpoints while running.
 
 ## Experiment 11: group commit
 
@@ -306,8 +307,9 @@ By default each durable write takes the log's lock and does its own fsync, so wi
 | steps-idem | 32 | 63 | 509 | 8.1× | 713 → 77 | 8.0 → 0.7 |
 
 - **Group commit removes most of the fsync cost under concurrency**: 8–15× more throughput and 5–12× lower p99 at 32 clients. With one client there is nothing to batch, so it changes nothing.
-- **Step tracking still costs more than retries, and the gap widens with group commit.** At 32 clients `steps` reaches about a third of `retry`'s throughput, compared with about half at 1 client in experiment 7. Experiment 13 explains why: twice as many durable writes in sequence per workflow, and on this disk the two logs' fsyncs collide and take about twice as long each.
+- **Step tracking still costs more than retries, and the gap widens with group commit.** At 32 clients `steps` reaches about a third of `retry`'s throughput, compared with about half at 1 client in the interleaved runs of experiment 7. Experiment 13 explains why: twice as many durable writes in sequence per workflow, and on this disk the two logs' fsyncs collide and take about twice as long each.
 - **The idempotency key still costs nothing measurable**: `steps-idem` is within 6% of `steps` in every row, in both directions.
+- **Caution on comparing strategies in this table.** Here each strategy's runs were done back to back, not interleaved with the other strategies, so drift in disk speed between strategies is not controlled. That is why the 1-client rows show `steps` 3.2× slower than `retry` (42 against 133 wf/s), while the interleaved runs in experiments 7 and 13 show 1.7–1.8×. The per-write and group-commit runs of the same strategy were interleaved, so the speed-up column is reliable. The 32-client gap of about 3× was confirmed by the interleaved runs in experiment 13.
 
 ## Experiment 12: request rate (open loop)
 
@@ -346,16 +348,6 @@ All earlier performance runs are closed-loop: a fixed number of clients, each wa
 | steps-idem | completed (worst seed) | 100% | 100% | 100% | 100% | 100% | 100% |
 |  | p50 ms | 24 | 48 | 61 | 63 | 67 | 66 |
 |  | p99 ms | 48 | 71 | 76 | 77 | 79 | 82 |
-
-MAXSYNC 93.9
-SUSTAIN false retry 50
-SUSTAIN false dedup 50
-SUSTAIN false steps 25
-SUSTAIN false steps-idem 25
-SUSTAIN true retry 800
-SUSTAIN true dedup 800
-SUSTAIN true steps 800
-SUSTAIN true steps-idem 800
 
 What this shows:
 
@@ -504,6 +496,42 @@ Rows for 3,200, 25,600 and 51,200 wf/s are in the full table and fall between th
 - I stopped at 102,400 wf/s. Beyond that the limit would be CPU and the load generator, not durable writes, which would no longer tell us anything about the recovery mechanisms. These workflows are tiny in-memory operations with no network hop, so the figure is an upper bound for this prototype, not an estimate for a real deployment.
 - Step tracking's cost under group commit is latency, not throughput: its median latency is about 3× `retry`'s at every rate, the same sequence-of-waits effect explained in experiment 13. `steps-idem` stays within a few milliseconds of `steps` at the median; its p99 is higher in some rows (up to 150 ms against 112 ms), with only three seeds per cell.
 
+## Experiment 19: overlapping executions of the same workflow
+
+Experiments 1–18 always repeated a request **after** the first one had finished or crashed. In a real system a client that times out can resend while the first execution is still running, so two executors run the same workflow at once. This was found missing when the repository was reviewed, and it changes one of the main conclusions. In-process simulation, 4 steps, 2 ms per effect. Source: [results/overlap_scenarios.csv](results/overlap_scenarios.csv), [results/overlap_random.csv](results/overlap_random.csv), [results/overlap.md](results/overlap.md).
+
+The fix tested here is a **conditional step commit** (`steps-idem-cas`): step `i` is recorded only if exactly `i` steps are already recorded, a compare-and-set on the step count. If another executor got there first, the commit records nothing and the executor continues from the recorded progress. It is combined with the idempotency keys of `steps-idem`.
+
+**19a. Three fixed scenarios**, 20 repetitions each. Cell = duplicate effects / missing effects / incorrect completed responses, summed over the 20 repetitions.
+
+| scenario | retry | dedup | steps | steps-commit-first | steps-idem | steps-idem-cas |
+|---|---|---|---|---|---|---|
+| second request 0.5 ms after the first, no crash | **80/0/40** | **80/0/40** | **80/0/40** | **60/0/40** | ok | ok |
+| second request 5 ms after the first (during step 2), no crash | **80/0/40** | **80/0/40** | **40/0/40** | **20/0/21** | ok | ok |
+| second request 0.5 ms after the first; both crash right after committing step 0; client retries | **40/0/20** | **40/0/20** | **20/20/20** | **0/20/20** | **0/20/20** | ok |
+
+The counts are exact multiples of 20 in every cell but one, so these scenarios behave the same way on almost every run; they depend on timing, so they are not guaranteed to.
+
+**19b. Random overlaps and crashes.** 1,000 workflows per seed, seeds 1–3. Half of the workflows get a second request at a random offset in [0, 8 ms). Each executor crashes at each fault point with probability 0.1, at most once. Afterwards the client retries until it gets a reply.
+
+| strategy | workflows | overlapping | duplicate effects | missing effects | incorrect responses | workflows with any violation | workflows whose progress record overran |
+|---|---|---|---|---|---|---|---|
+| retry | 3,000 | 1,489 | 7,331 | 0 | 2,579 | 2,587 | 0 |
+| dedup | 3,000 | 1,489 | 6,741 | 0 | 2,510 | 2,529 | 0 |
+| steps | 3,000 | 1,489 | 2,368 | 97 | 1,777 | 1,788 | 340 |
+| steps-commit-first | 3,000 | 1,489 | 396 | 1,525 | 1,576 | 1,576 | 356 |
+| steps-idem | 3,000 | 1,489 | 0 | **101** | **135** | **135** | 338 |
+| steps-idem-cas | 3,000 | 1,489 | 0 | 0 | 0 | **0** | 0 |
+
+All strategies recovered every workflow. On the 17 single-executor failure points of experiment 1, `steps-idem-cas` also has no violation, so the conditional commit does not break anything the earlier experiments covered.
+
+What this shows:
+
+- **Idempotency keys stop duplicate effects from overlapping executors, but they do not protect the progress record.** Two executors that both finish step 0 both record it, so the record says two steps are done when only one is. Overlap alone is harmless with keys (rows 1 and 2 of 19a). The damage comes when something then trusts that inflated record: a later retry skips the step that was never run (a missing effect), or an executor reads a record that already counts `n` steps and replies "completed" while the last step is still in progress (an incorrect response with no missing effect). In 19b this happened to 135 of 3,000 workflows.
+- **Request deduplication does not help with overlap**, because the response record is written only at the end and neither executor finds one when it starts.
+- **The conditional commit closes this.** With it, only one executor can record each step, the progress record never overran, and there were 0 violations. It adds no durable writes, only a comparison under the store's lock. Its throughput cost was not measured separately.
+- The same failure class exists in real workflow engines, which typically prevent it with a lease on each workflow instance, a fencing token, or a conditional write on the progress record. The conditional commit here is the simplest of these.
+
 ## The targeted improvement
 
 **Gap chosen:** the one-step uncertain window in `steps` (effect applied, commit lost), because experiments 1 and 2 show it is the only remaining source of error once step tracking is in place.
@@ -514,24 +542,25 @@ Rows for 3,200, 25,600 and 51,200 wf/s are in the full table and fall between th
 
 **What it costs:** see experiments 4, 7 and 11. No additional progress writes, and one stored key per effect at the sink.
 
-**What it relies on:** the sink must record each key atomically with its effect (experiment 9 shows a duplicate otherwise), it must store keys for as long as a replay is possible (experiment 10), the key must be stable across restarts (it is derived from durable IDs, not generated at run time), and a step must be deterministic so that a replay sends the same effect.
+**What it relies on:** the sink must record each key atomically with its effect (experiment 9 shows a duplicate otherwise), it must store keys for as long as a replay is possible (experiments 10 and 16), only one executor may record each step (experiment 19 shows a skipped step otherwise, and adds a conditional commit to enforce it), the key must be stable across restarts (it is derived from durable IDs, not generated at run time), and a step must be deterministic so that a replay sends the same effect.
 
 ## Conclusions
 
-The research question was: which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose? Across 18 experiments, the answers are:
+The research question was: which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose? Across 19 experiments, the answers are:
 
 1. **Retries alone are sufficient only for crashes before the first effect.** Every later failure, including a lost reply and a repeated request, reapplies effects, and the damage grows with how far the workflow got (experiments 1, 2, 6).
 2. **Request deduplication is sufficient for lost replies and repeated requests, and nothing else.** Any crash before the response record is written reruns the whole workflow. Under random process kills it was no better than retries (experiments 1, 6, 15).
 3. **Durable step tracking narrows the duplicate window to one step but cannot close it.** When the effect and the progress commit are separate operations, a crash between them leaves an uncertain outcome. With a real 2 ms effect call, 96% of interrupted workflows hit that window, because the window lasts as long as the call (experiments 1, 5, 6). This is the project's central boundary result: a durable progress log alone does not give exactly-once effects.
 4. **Reordering the commit before the effect trades duplicates for silent losses.** It fails less often but reports success for work that never happened, and a crashing sink brings duplicates back (experiments 1, 6, 15).
-5. **A per-step idempotency key honoured by the sink closes the window**, with zero violations under every injected failure: simulated crashes, real `SIGKILL` of the server, of the sink, and of both at once (experiments 1, 2, 5, 6, 9, 15). It holds only under three conditions, each demonstrated by an experiment that breaks it:
+5. **A per-step idempotency key honoured by the sink closes the window** when one executor runs each workflow at a time, with zero violations under every such injected failure: simulated crashes, real `SIGKILL` of the server, of the sink, and of both at once (experiments 1, 2, 5, 6, 9, 15). It holds only under four conditions, each demonstrated by an experiment that breaks it:
    - the sink must record the key **atomically with the effect** (experiments 9, 15);
    - the sink must keep the key **for as long as a client may still retry**; duplicates past the window follow the tail of the retry-delay distribution (experiments 10, 16);
+   - only **one executor may record each step**. When a repeated request overlaps a running execution and either then crashes, keys alone let the progress record overcount, so a step is skipped or completion is reported early. A conditional step commit fixes it: 135 of 3,000 workflows had violations without it, 0 with it (experiment 19);
    - steps must be **deterministic**, so a replay sends the same effect (assumed throughout, not tested).
 
    In effect, the improvement does not remove the need for an atomic commit. It moves it from across two systems (engine progress and external effect), where it is impossible here, to inside one (the sink), where it is a single log record.
 6. **Costs.**
-   - Step tracking roughly halves throughput (1.7–2.0× fewer workflows per second) because it doubles the durable writes. Under concurrency on one disk the gap grows to about 3×, because the two logs' fsyncs collide (experiments 4, 7, 11, 13).
+   - Step tracking roughly halves throughput (1.7–1.9× fewer workflows per second in the interleaved runs) because it doubles the durable writes. Under concurrency on one disk the gap grows to about 3×, because the two logs' fsyncs collide (experiments 4, 7, 11, 13).
    - The idempotency key adds no engine writes. It costs about 4–5% throughput from CPU work, up to about 10% with fsync on short workflows, and about 2× the sink's bytes per effect (experiments 7, 11).
    - Durable state also slows restarts: restart time grows with the log until it is checkpointed and truncated (experiments 8, 10, 17). Truncation then shifts the retention problem to the sink's key table (experiment 16).
 7. **Two engineering findings matter as much as the recovery mechanism for performance.**
@@ -542,17 +571,18 @@ The research question was: which recovery mechanism is sufficient for a given fa
 
 ## Limits of these results
 
-- Experiments 1–4 simulate crashes in-process; experiments 5, 6, 8, 9 and 10 use real server or sink processes and `SIGKILL`. None covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
+- Experiments 1–4, 7, 11–14 and 16–19 run in one process (crashes, where there are any, are simulated); experiments 5, 6, 8, 9, 10 and 15 use real server or sink processes and `SIGKILL`. None covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
 - The retention experiment (16) is simulated with time in ticks and a chosen delay distribution; real retry delays would have to be measured.
 - Every workload is synthetic: the effect is "increment a counter by one", and every step is deterministic. A step whose effect depends on non-deterministic input would need its input recorded before the effect for a replay to be safe.
-- Experiments 6 and 15 count outcomes of kills at random times, which depend on OS timing and are not exactly reproducible; experiments 1, 2, 5, 9 and 16 are deterministic.
+- Experiments 6, 15 and 19 depend on OS timing (kills at random times, overlapping executors), so their counts are not exactly reproducible; experiments 1, 2, 5, 9 and 16 are deterministic.
+- Experiments 4 and 11 ran each strategy back to back rather than interleaved, so their cross-strategy ratios carry drift; experiments 7 and 13 repeat the comparison interleaved.
 - Performance numbers come from one laptop (Apple silicon, macOS, where Go's fsync issues `F_FULLFSYNC`). Experiment 7 repeats each cell 5 times, experiments 11, 12, 14, 17 and 18 three times, and experiment 4 once. Linux was not tested.
 - Experiment 13's explanation of the group-commit gap rests partly on how this laptop's disk handles concurrent fsyncs on two files; other storage may behave differently.
 - The open-loop runs (experiments 12, 14 and 18) are short: 2 s of arrivals per cell. With group commit no capacity limit was reached up to 102,400 wf/s, a figure that reflects tiny in-memory workflows with no network hop.
 
 ## Future work
 
-The questions the project set out to answer are answered, and every follow-up raised along the way has been carried out (experiments 5–18). What remains is outside the prototype's scope:
+The questions the project set out to answer are answered, and every follow-up raised along the way has been carried out (experiments 5–19). What remains is outside the prototype's scope:
 
 1. **Other platforms and storage.** Repeat the performance experiments on Linux and with the progress log and the sink on separate disks or machines. Experiment 13 shows part of step tracking's cost on this laptop comes from both logs sharing one disk.
 2. **A real external API.** Replace the synthetic counter with an effect that has its own semantics (for example a mock payment service), and test steps whose input is not deterministic, which would need their input recorded before the effect.

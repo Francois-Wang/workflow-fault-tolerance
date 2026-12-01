@@ -25,11 +25,19 @@ const (
 	Steps       Strategy = "steps"              // effect, then durable per-step commit (at-least-once)
 	CommitFirst Strategy = "steps-commit-first" // durable per-step commit, then effect (at-most-once)
 	StepsIdem   Strategy = "steps-idem"         // Steps + per-step idempotency key honoured by the sink
+	// StepsIdemCAS adds a conditional step commit to StepsIdem: step i is
+	// recorded only if exactly i steps are recorded, so two executors of the
+	// same workflow cannot both record the same step (experiment 19).
+	StepsIdemCAS Strategy = "steps-idem-cas"
 )
 
 var strategies = []Strategy{Retry, Dedup, Steps, CommitFirst, StepsIdem}
 
-func (s Strategy) tracksSteps() bool { return s == Steps || s == CommitFirst || s == StepsIdem }
+func (s Strategy) tracksSteps() bool {
+	return s == Steps || s == CommitFirst || s == StepsIdem || s == StepsIdemCAS
+}
+
+func (s Strategy) usesKeys() bool { return s == StepsIdem || s == StepsIdemCAS }
 
 // ---------------------------------------------------------------- trace
 
@@ -494,6 +502,28 @@ func (st *Store) CommitStep(id string, step, val int) {
 	st.maybeCheckpoint()
 }
 
+// CommitStepAt records step `step` only if exactly `step` steps are already
+// recorded for id (a compare-and-set on the step count). It returns false,
+// recording nothing, if another executor got there first.
+func (st *Store) CommitStepAt(id string, step, val int) bool {
+	st.ckmu.RLock()
+	st.mu.Lock()
+	if len(st.steps[id]) != step {
+		st.mu.Unlock()
+		st.ckmu.RUnlock()
+		return false
+	}
+	st.steps[id] = append(st.steps[id], val)
+	if st.path != "" && st.n > 0 && len(st.steps[id]) == st.n {
+		st.order = append(st.order, id)
+	}
+	st.mu.Unlock()
+	st.wal.commit("step " + id + " " + strconv.Itoa(step) + " " + strconv.Itoa(val))
+	st.ckmu.RUnlock()
+	st.maybeCheckpoint()
+	return true
+}
+
 // ---------------------------------------------------------------- fault injection
 
 // Fault is the fault plan for one logical workflow. Deterministic mode fires
@@ -564,7 +594,7 @@ func newSystem(strat Strategy, n int, dir string, fsync bool, latency time.Durat
 	}
 	s := &Server{strat: strat, n: n,
 		store: &Store{responses: map[string]Response{}, steps: map[string][]int{}, wal: newWAL(sp, fsync)},
-		sink: &Sink{idempotent: strat == StepsIdem, value: map[string]int{}, applied: map[string]int{},
+		sink: &Sink{idempotent: strat.usesKeys(), value: map[string]int{}, applied: map[string]int{},
 			attempts: map[string]int{}, keys: map[string]int{}, wal: newWAL(kp, fsync), latency: latency},
 	}
 	s.eff = s.sink
@@ -625,7 +655,7 @@ func (s *Server) run(id string, f *Fault) Response {
 	}
 	for i := start; i < s.n; i++ {
 		key := ""
-		if s.strat == StepsIdem {
+		if s.strat.usesKeys() {
 			key = id + "/" + strconv.Itoa(i)
 		}
 		if s.strat == CommitFirst {
@@ -642,7 +672,18 @@ func (s *Server) run(id string, f *Fault) Response {
 		val = s.eff.Apply(id, i, key, s.tr)
 		s.at(id, f, "after_effect", i)
 		s.at(id, f, "before_commit", i)
-		if s.strat.tracksSteps() {
+		if s.strat == StepsIdemCAS {
+			if !s.store.CommitStepAt(id, i, val) {
+				// Another executor already recorded this step: adopt its
+				// progress and continue from there.
+				done := s.store.Steps(id)
+				s.tr.add("commit_conflict", id, i, fmt.Sprintf("step already recorded by another executor; continuing from step %d", len(done)))
+				val = done[len(done)-1]
+				i = len(done) - 1
+				continue
+			}
+			s.tr.add("commit", id, i, "step recorded after its effect (conditional)")
+		} else if s.strat.tracksSteps() {
 			s.store.CommitStep(id, i, val)
 			s.tr.add("commit", id, i, "step recorded after its effect")
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func run1(st Strategy, pt string, step int, dup bool) Verdict {
@@ -228,5 +229,21 @@ func TestKeyExpiry(t *testing.T) {
 	s.Handle("b", nil)
 	if s.sink.applied["b/1"] != 2 {
 		t.Fatalf("after window: applied %d times, want 2", s.sink.applied["b/1"])
+	}
+}
+
+// Two overlapping executors that both crash after committing step 0 make
+// plain step tracking with keys skip a step; the conditional commit does not.
+func TestOverlapConditionalCommit(t *testing.T) {
+	for _, c := range []struct {
+		st       Strategy
+		wantMiss int
+	}{{StepsIdem, 1}, {StepsIdemCAS, 0}} {
+		s := newSystem(c.st, 4, "", false, 2*time.Millisecond, false)
+		v, _ := overlapOnce(s, "wf", 4, []time.Duration{0, 500 * time.Microsecond},
+			[]*Fault{{point: "after_commit", step: 0}, {point: "after_commit", step: 0}})
+		if v.Missing != c.wantMiss || v.Dup != 0 || !v.Recovered {
+			t.Errorf("%s: got %+v, want %d missing", c.st, v, c.wantMiss)
+		}
 	}
 }
