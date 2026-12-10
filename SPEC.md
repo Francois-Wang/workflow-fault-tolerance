@@ -19,6 +19,8 @@
 | `steps-idem` (the improvement) | same as `steps` | same as `steps`; each effect carries the key `<workflow ID>/<step>` | **yes** |
 | `steps-idem-cas` (refinement, experiment 19) | same as `steps` | same as `steps-idem`, but step `i` is recorded only if exactly `i` steps are recorded; on a conflict the executor continues from the recorded progress | **yes** |
 
+**Workflows from real applications (experiments 20–22).** Four request paths read from real code: Rocket Rides' ride request, Temporal's money-transfer template, and DeathStarBench's compose-post and hotel reservation. Their steps differ in kind: a *local* write to the application database that holds the progress record (committed in the same transaction as the step record under step tracking), an *append* (an external write that is not idempotent), an *upsert* keyed by an ID generated earlier in the workflow, a *generate* step that returns a fresh ID, and a *read*. Each external write's sink either honours idempotency keys (Stripe, bank reference IDs), cannot (an email provider), or is a database the developer runs, where a key can be added. `steps-idem-cas` uses keys only where the real sink honours them; `steps-idem-cas+app-keys` also adds them at the developer's databases; `steps-idem-cas+lock90` (experiment 21 only) also locks the workflow for 90 s of trace time per request, as Rocket Rides locks its idempotency key, and answers a concurrent request with 409 Conflict. Remote calls take times drawn from the Azure Functions 2019 trace (`data/azure2019/`). The oracle counts, per effect step, applications beyond the first (for an upsert: distinct entities beyond the first) and steps never applied.
+
 `steps-commit-first` is a control: it shows that reordering commit and effect does not close the window, it only changes a duplicate into a missing effect.
 
 In `steps-idem` and `steps-idem-cas` the sink checks and records the key in the same atomic operation as the effect. That atomicity is inside the sink. The effect and the engine's progress commit remain separate in every strategy.
@@ -27,7 +29,7 @@ In `steps-idem` and `steps-idem-cas` the sink checks and records the key in the 
 
 **Base model (experiments 1–8, 10–14, 16–18).** Crash-stop of the executor with restart; durable state in the progress store and sink survives; no corruption, no Byzantine behaviour; the sink and the progress store do not fail; at most one executor runs a given workflow at a time.
 
-**Extensions.** The sink also crashes and restarts (experiments 9 and 15); the server and the sink crash in the same run (experiment 15); two executors run the same workflow at once because a repeated request arrives while the first is still running (experiment 19). Power loss, disk corruption and network partitions are out of scope in every experiment.
+**Extensions.** The sink also crashes and restarts (experiments 9 and 15); the server and the sink crash in the same run (experiment 15); two executors run the same workflow at once because a repeated request arrives while the first is still running (experiment 19), or because a client re-sends after a timeout while a slow workflow is still running (experiment 21). Power loss, disk corruption and network partitions are out of scope in every experiment.
 
 Server faults are injected at named points:
 
@@ -45,6 +47,7 @@ Three schedule types:
 
 - **Deterministic**: fire once at one named point. Exactly replayable.
 - **Random by point**: each point fails with probability `p`, drawn from a generator seeded by `hash(seed, workflow ID)`, so the outcome does not depend on thread interleaving. Exactly replayable.
+- **Random on the workflow's timeline** (experiment 20b): one crash per workflow at a uniformly random time over its remote calls laid back to back with their trace durations; the executor crashes when the call in flight returns. Exactly replayable.
 - **Random in time** (experiments 6, 15 and 19): `SIGKILL` sent at seeded random intervals, or a second executor started at a seeded random offset. The schedule is seeded, but where it lands depends on OS timing, so counts vary slightly between runs.
 
 ## Correctness oracle
@@ -81,6 +84,9 @@ Invariants a correct strategy must satisfy under the failure model: no duplicate
 | 17 | Checkpointing while running |
 | 18 | Open-loop rates up to 102,400 wf/s with group commit |
 | 19 | Overlapping executions of the same workflow, and the conditional step commit |
+| 20 | Four real workflows: every failure point (20a) and one crash at a random time on each workflow's timeline (20b) |
+| 21 | Client timeouts with trace durations: how many workflows get overlapping executions, and the resulting violations |
+| 22 | Failure-free latency added per workflow with trace durations, fsync on |
 
 ## Simplifications to be aware of
 
@@ -92,5 +98,6 @@ Invariants a correct strategy must satisfy under the failure model: no duplicate
 - **Both processes crashing** (experiment 15): the server and the sink are killed from outside at independent random times.
 - **Group commit** (experiments 11–13, 17 and 18): optionally, concurrent writers to a log share one write and one fsync; each writer returns only after the fsync covering its record. Durability per record is unchanged.
 - By default each durable write takes the log's lock and does its own fsync, so throughput does not scale with concurrency when fsync is on; group commit is an option.
-- Load is closed-loop (fixed number of clients) except in experiments 12, 14 and 18, which use open-loop Poisson arrivals at a fixed rate.
+- Load is closed-loop (fixed number of clients) except in experiments 12, 14 and 18, which use open-loop Poisson arrivals at a fixed rate, and experiment 21, where workflows arrive 1 ms apart.
+- Experiments 20–22 run in one process. Experiment 21 runs at 1/20 of trace speed (durations and timeouts both scaled); experiment 22 runs in real time with each step capped at 2 s.
 - Retry budgets: 10 attempts per workflow in experiments 1, 5 and 9; 100 in experiment 2; 500 in experiments 6 and 15; 20 after the overlapping attempts in experiment 19. No run exhausted its budget.

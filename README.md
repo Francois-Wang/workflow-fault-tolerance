@@ -41,10 +41,12 @@ The effect and the progress commit are always two separate operations; nothing m
 - [diag.go](diag.go) — diagnostics for the group-commit gap (experiment 13) and the throughput drop past capacity (experiment 14).
 - [followups.go](followups.go) — server and sink crashing together (15), sink key retention (16), checkpointing while running (17), high request rates (18).
 - [overlap.go](overlap.go) — overlapping executions of the same workflow (19).
+- [workloads.go](workloads.go) — four request paths taken from real applications (Rocket Rides, Temporal's money-transfer template, DeathStarBench's compose-post and hotel reservation), with step durations from the Azure Functions 2019 trace (20–22).
 - [engine_test.go](engine_test.go) — tests pinning the boundary results.
 - [plots.py](plots.py) — the three plots in `results/`.
 - [reproduce.sh](reproduce.sh) — reruns every experiment and rewrites `results/` and `traces*/`.
 - `report/` — the capstone report: `main.tex`, `refs.bib`, and `figures/make_figures.py`, which builds the three data figures from `results/`. To rebuild the PDF, run `latexmk -pdf main.tex` there, or upload `report/overleaf-upload.zip` (made by zipping those files) to Overleaf.
+- `data/` — [derive_azure2019.py](data/derive_azure2019.py) turns the public Azure Functions 2019 trace into the small files in `data/azure2019/` that experiments 20–22 read (step-duration quantiles, per-minute arrivals, per-application function counts, and [a summary](data/azure2019/summary.md)). The raw trace (143 MB) is not committed; the script's header says how to download it.
 - `results/` — one CSV per experiment (raw data) and a markdown table (what the program printed), plus plots.
 - `traces/` — one JSONL trace per (strategy, failure point) from experiment 1; `traces-real/` — the same from real process kills (experiment 5); `traces-sink/` — the sink's log for each sink-crash run (experiment 9).
 
@@ -60,6 +62,6 @@ go test ./...
 ./reproduce.sh
 ```
 
-`reproduce.sh` takes about 40 minutes and overwrites the committed results. To run one experiment, use `go run . <name>`, where the name is one of `matrix random recovery perf realmatrix realkill realreplay sinkcrash checkpoint perfrep groupcommit openloop gcdiag alternation overload bothcrash retention periodic highrate sustained overlap`. Groups: `all` (1–4), `real` (5, 6, 8, 9, 10), `perfrep` (7), `load` (11, 12), `diag` (13, 14), `followups` (15–19, including 18b).
+`reproduce.sh` takes about 50 minutes and overwrites the committed results. To run one experiment, use `go run . <name>`, where the name is one of `matrix random recovery perf realmatrix realkill realreplay sinkcrash checkpoint perfrep groupcommit openloop gcdiag alternation overload bothcrash retention periodic highrate sustained overlap wlmatrix wlcrash wltimeout wlcost`. Groups: `all` (1–4), `real` (5, 6, 8, 9, 10), `perfrep` (7), `load` (11, 12), `diag` (13, 14), `followups` (15–19, including 18b), `workloads` (20–22).
 
-Correctness results of experiments 1, 2, 5, 9 and 16 are deterministic and reproduce exactly. Experiments 6, 15 and 19 depend on OS timing, and all timing numbers depend on the machine and on other activity on it.
+Correctness results of experiments 1, 2, 5, 9, 16, 20a and 20b are deterministic and reproduce exactly. Experiments 6, 15, 19 and 21 depend on OS timing, and all timing numbers depend on the machine and on other activity on it.

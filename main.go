@@ -291,4 +291,16 @@ func main() {
 	if which == "diag" || which == "overload" {
 		overloadDiag()
 	}
+	if which == "workloads" || which == "wlmatrix" {
+		wlMatrix()
+	}
+	if which == "workloads" || which == "wlcrash" {
+		wlCrash()
+	}
+	if which == "workloads" || which == "wltimeout" {
+		wlTimeout()
+	}
+	if which == "workloads" || which == "wlcost" {
+		wlCost()
+	}
 }

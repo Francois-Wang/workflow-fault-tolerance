@@ -1,6 +1,6 @@
 # Results: which recovery mechanism is sufficient for which failure?
 
-All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17, and experiment 19 on 2026-11-30, by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7), `go run . load` (experiments 11 and 12), `go run . diag` (experiments 13 and 14) and `go run . followups` (experiments 15–19). [reproduce.sh](reproduce.sh) runs all of them and writes every file in `results/`. Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5, 9 and 16 are deterministic; experiments 6, 15 and 19 and all timing numbers depend on the machine and the run. The [Conclusions](#conclusions) section answers the research question.
+All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026-11-17, experiment 19 on 2026-11-30 and experiments 20–22 on 2026-12-04, by `go run . all` (experiments 1–4, in-process simulation), `go run . real` (experiments 5, 6, 8, 9 and 10, real server and sink processes killed with `SIGKILL`), `go run . perfrep` (experiment 7), `go run . load` (experiments 11 and 12), `go run . diag` (experiments 13 and 14) `go run . followups` (experiments 15–19) and `go run . workloads` (experiments 20–22, which read the trace-derived files in `data/azure2019/`). [reproduce.sh](reproduce.sh) runs all of them and writes every file in `results/`. Definitions are in [SPEC.md](SPEC.md). Correctness numbers in experiments 1, 2, 5, 9, 16 and 20 are deterministic; experiments 6, 15, 19 and 21 and all timing numbers depend on the machine and the run. The [Conclusions](#conclusions) section answers the research question.
 
 ## Summary
 
@@ -14,6 +14,8 @@ All numbers below were produced (Go 1.26.2, Apple silicon Mac, 11 cores) on 2026
 | `steps-idem-cas` (refinement) | everything `steps-idem` covers, plus overlapping executions of the same workflow (experiment 19) | the sink-side limits of `steps-idem` still apply | same writes as `steps-idem`; throughput not measured separately |
 
 The main result: **durable step tracking narrows the duplicate window from "the whole workflow" to "one step", but cannot close it.** Changing the order of commit and effect does not close it either; it turns the duplicate into a silently missing effect. The window closes only when the sink itself recognises a replayed step, here through a per-step idempotency key that the sink records atomically with the effect. That moves the atomic commit the problem needs from across two systems (engine progress and external effect) to inside one (the sink), and it moves the unbounded state from the engine's log to the sink's key table. Keys alone are still not enough when two executions of the same workflow overlap: both record the same step and the progress record overcounts. A conditional step commit is also needed (experiment 19).
+
+Experiments 20–22 repeat the comparison on four workflows taken from real applications, with step durations from the Azure Functions 2019 trace. The answers hold. These workflows also show which real effects keys cannot reach, and that at real step durations step tracking costs a median 1–2% of latency rather than half the throughput ([Conclusions](#conclusions), points 6 and 8).
 
 ## Experiment 1: one failure, every failure point
 
@@ -550,6 +552,133 @@ What this shows:
 - **The conditional commit closes this.** With it, only one executor can record each step, the progress record never overran, and there were 0 violations. It adds no durable writes, only a comparison under the store's lock. Its throughput cost was not measured separately.
 - The same failure class exists in real workflow engines. Leases coordinate which executor owns a workflow instance, but a lease alone does not stop an executor that pauses, loses its lease and resumes; the protected resource has to reject stale operations, for example by checking fencing tokens. A conditional write on the progress record is such a check for the progress store; the conditional commit here is the simplest form of it.
 
+## Experiments 20–22: workflows from real applications
+
+Experiments 1–19 use one synthetic workflow: `n` steps, each "increment a counter" at one sink, each taking the same fixed time. Experiments 20–22 replace it with the request paths of four real applications and with step durations from a production trace. In-process simulation with the same strategies, fault points and progress store as before. Source: [workloads.go](workloads.go); the trace-derived inputs are in [data/azure2019/](data/azure2019/summary.md).
+
+**The workflows.** Each was read from the application's source code or from the article that describes it. A step's kind says what happens when it is repeated:
+
+- *local*: a write to the application's own database, the one that also holds the progress record. With step tracking, the write and the step record commit in one transaction, as in Rocket Rides' "atomic phases".
+- *append*: an external write that is not idempotent: a charge, a row inserted without a unique key, a MongoDB `$push`, an email.
+- *upsert*: an external write keyed by an ID generated earlier in the same workflow, such as an insert under a unique index on `post_id` or a Redis `ZADD`. Repeating it with the same ID changes nothing; repeating it with a newly generated ID creates a second entity.
+- *generate* and *read*: a call that returns a fresh ID, or a read. No effect.
+
+| workflow | source | steps, in order (kind; idempotency key) |
+|---|---|---|
+| `rocket-rides` | ride request in Rocket Rides, the reference application of [brandur.org/idempotency-keys](https://brandur.org/idempotency-keys) (2017), code in `brandur/rocket-rides-atomic` | create ride + audit record (local); Stripe charge (append; Stripe honours keys); save charge ID and stage the receipt job (local); send receipt email (append; no key) |
+| `money-transfer` | Temporal's money-transfer template, `temporalio/money-transfer-project-template-go` | withdraw (append; bank reference ID); deposit (append; bank reference ID) |
+| `compose-post` | DeathStarBench social network, `ComposePostHandler.h` and the services it calls | unique post ID (generate); shorten URLs (append: insert; no key); look up creator (read); store post (upsert on `post_id`); user timeline (append: `$push`; no key); home timelines (upsert: `ZADD`) |
+| `hotel-reserve` | DeathStarBench hotel reservation, frontend `reservationHandler` and `MakeReservation` | check user (read); make reservation (append: insert without a unique key) |
+
+"No key" means two different things. At a database the developer runs (MongoDB here), the published application uses no key, but one could be added, for example a unique index on a request-and-step key. At a third-party API without keys (the email provider), the developer cannot add one. So the key-based strategy appears twice: `steps-idem-cas` uses keys only where the real sink honours them (the application as built), and `steps-idem-cas+app-keys` also adds them at the developer's own databases. Rocket Rides as published is close to `steps-idem-cas`: recovery points committed in the same transaction as the local writes, Stripe idempotency keys, and a lock on each request (experiment 21). Temporal records each completed activity in the workflow history and runs activities at least once; the template passes reference IDs that a real bank would use as keys (its mock bank accepts them but does not check them).
+
+Two simplifications: DeathStarBench issues some calls concurrently, and they run here in the order the handler waits for them; and DeathStarBench's handler treats a duplicate-key error on the post insert as a failure, whereas here it counts as success, as a careful implementation would.
+
+**Step durations.** Every step that makes a remote call takes a time drawn from the execution times of orchestration-triggered functions in the Azure Functions 2019 trace (Shahrad et al., USENIX ATC 2020): 5,761 functions in 758 applications, 175 million invocations over 14 days. Weighted by invocations, the median is 33 ms, p75 443 ms, p90 1.8 s and p99 34 s. The trace groups Durable Functions orchestrators (short dispatchers, about 30 ms at the median according to the paper) with the activities they call, so short durations are over-represented. A second distribution, all functions in the trace, has median 128 ms, p90 1.7 s and p99 19 s. Draws are floored at 1 ms (the trace reports whole milliseconds) and capped at 230 s (Azure Functions' HTTP response limit). Each draw is a deterministic function of (seed, workflow, step), so every strategy sees the same durations. The trace gives percentiles of 30-second averages, so its tails are narrower than per-invocation tails. It does not say which call is which, so every remote call draws from the same distribution. As context for the workflow lengths: an application with orchestration triggers has a median of 4 orchestration-triggered functions (p90 15), one or more orchestrators plus their activities.
+
+### Experiment 20: which steps each strategy leaves exposed
+
+**20a. Every failure point.** The experiment 1 matrix on each workflow: one failure per run at each fault point of each step, plus a lost reply and a repeated request; the client retries until it gets a reply. Deterministic. Cell = failure points with any violation / all failure points. Source: [results/workloads_matrix.md](results/workloads_matrix.md), [results/workloads_matrix.csv](results/workloads_matrix.csv).
+
+| workflow | steps | retry | dedup | steps | steps-commit-first | steps-idem-cas | steps-idem-cas+app-keys |
+|---|---|---|---|---|---|---|---|
+| rocket-rides | 4 | **19/21** | **16/21** | **4/21** | **4/21** | **2/21** | **2/21** |
+| money-transfer | 2 | **11/13** | **8/13** | **4/13** | **4/13** | 0/13 | 0/13 |
+| compose-post | 6 | **23/29** | **20/29** | **4/29** | **8/29** | **4/29** | 0/29 |
+| hotel-reserve | 2 | **7/13** | **4/13** | **2/13** | **2/13** | **2/13** | 0/13 |
+
+Which steps' effects were duplicated (D) or lost (L) at some failure point:
+
+| workflow | retry and dedup | steps | steps-commit-first | steps-idem-cas | steps-idem-cas+app-keys |
+|---|---|---|---|---|---|
+| rocket-rides | D: all four, including the ride record | D: charge, email | L: charge, email | D: email | D: email |
+| money-transfer | D: withdraw, deposit | D: withdraw, deposit | L: withdraw, deposit | — | — |
+| compose-post | D: URLs, post, user timeline, home timelines | D: URLs, user timeline | L: all four writes | D: URLs, user timeline | — |
+| hotel-reserve | D: reservation | D: reservation | L: reservation | D: reservation | — |
+
+**20b. A crash at a random time.** One crash per workflow at a uniformly random time on its timeline, the workflow's remote calls back to back with their trace durations. The executor crashes when the call in flight at that time returns, after the sink has applied it, as a request already sent would be (experiment 6 showed this with real `SIGKILL`). Local work takes no time on this timeline. Placing the crash on the timeline rather than with a wall-clock timer keeps the result deterministic and free of timer noise. The prediction for each workflow is the share of its timeline spent in calls whose interruption the strategy cannot repair, averaged over workflows. 10,000 workflows per cell, orchestration durations. Cell = fraction of crashes that caused a violation (predicted). Source: [results/workloads_crash.md](results/workloads_crash.md), [results/workloads_crash.csv](results/workloads_crash.csv).
+
+| workflow | retry | dedup | steps | steps-commit-first | steps-idem-cas | steps-idem-cas+app-keys |
+|---|---|---|---|---|---|---|
+| rocket-rides | 100% (100%) | 100% (100%) | 100% (100%) | 0% (0%) | 50.3% (50.3%) | 50.3% (50.3%) |
+| money-transfer | 100% (100%) | 100% (100%) | 100% (100%) | 0% (0%) | 0% (0%) | 0% (0%) |
+| compose-post | 83.7% (83.6%) | 83.7% (83.6%) | 33.1% (33.1%) | 0% (0%) | 33.1% (33.1%) | 0% (0%) |
+| hotel-reserve | 49.4% (49.6%) | 49.4% (49.6%) | 49.4% (49.6%) | 0% (0%) | 49.4% (49.6%) | 0% (0%) |
+
+With durations from all functions in the trace instead, every cell is within 0.4 points of these.
+
+What experiment 20 shows:
+
+- **Three kinds of step that the synthetic counter lacks change which mechanism is enough.**
+  - *Local writes are protected for free by step tracking.* Two of Rocket Rides' four steps write its own database. With step tracking they commit in the same transaction as the step record and were never duplicated or lost; under `retry` and `dedup` they were duplicated like any other effect (a second ride record).
+  - *An idempotent write is safe to repeat only with a recorded ID.* `compose-post` stores the post under a unique `post_id` and adds it to followers' timelines with `ZADD`, both safe to repeat. Under `retry` and `dedup`, a rerun generates a new post ID, so a crash after the post is stored produces a second post. Step tracking records the generated ID, and those two steps were never duplicated. This is the determinism condition in the [Conclusions](#conclusions) (point 5) met in practice: generating an ID is not deterministic, so its result has to be recorded before any effect uses it.
+  - *Keys protect only the sinks that honour them.* `money-transfer` is safe as built, because both banks take a reference ID. Rocket Rides as built still sends the receipt email twice at 2 of 21 failure points, and half of all random crashes during a ride request duplicate it, because the email provider takes no key. The developer can add keys at their own databases, which takes `compose-post` and `hotel-reserve` to zero, but not at a third-party API. (Rocket Rides sends the email from a staged job in a separate worker; the worker also sends and then marks the job done, so the window is the same.)
+- **For random crashes, the mix of steps decides the rate, not the duration distribution.** The fraction of crashes that cause a violation is the share of a workflow's call time spent in unprotected calls. When every call draws from the same distribution, that share averages to the share of unprotected calls whatever the distribution is, which is why the two duration distributions give the same rates. Durations would matter if some calls were systematically slower than others (a payment API slower than a cache), which the trace cannot show.
+- **Commit-first shows no violations here, but only because the window it leaves has zero width on this timeline.** It loses an effect when the crash falls after the commit and before the call is sent, which takes only local work. Experiment 20a shows that the loss is silent when it happens, and experiment 6 measured it with real kills.
+
+### Experiment 21: client timeouts with trace durations
+
+Experiment 19 created overlapping executions by sending a second request at a chosen offset. Here they arise only from the durations in the trace. The client re-sends its request each time a timeout passes without a reply, without cancelling the earlier execution, for at most 3 requests, and takes the first reply. There are no crashes. Timeouts are 1, 5, 29 and 60 s of trace time. 29 s is the default integration timeout of Amazon API Gateway, and 60 s is the activity timeout in Temporal's template. The run goes at 1/20 of trace speed (durations and timeouts both scaled), with workflows arriving 1 ms apart, 2,000 workflows per cell and orchestration durations. `steps-idem-cas+lock90` adds Rocket Rides' lock: a request locks the workflow (`IDEMPOTENCY_KEY_LOCK_TIMEOUT = 90` seconds in its `api.rb`), a request that finds the lock held gets 409 Conflict, and the client keeps waiting for the first reply. Cell = workflows with any violation / workflows that had two or more executions running at once; in parentheses, workflows whose progress record overran. Source: [results/workloads_timeout.md](results/workloads_timeout.md), [results/workloads_timeout.csv](results/workloads_timeout.csv).
+
+| workflow | timeout | re-sent (predicted from trace) | retry | dedup | steps | steps-idem-cas | steps-idem+app-keys | steps-idem-cas+app-keys | steps-idem-cas+lock90 |
+|---|---|---|---|---|---|---|---|---|---|
+| rocket-rides | 1 s | 686 (682) | 686/685 | 684/684 | 685/685 (685) | 391/684 | 685/685 (685) | 391/685 | 0/0 |
+| rocket-rides | 29 s | 51 (51) | 51/51 | 51/51 | 51/51 (51) | 26/51 | 51/51 (51) | 26/51 | 0/0 |
+| rocket-rides | 60 s | 26 (26) | 26/26 | 26/26 | 26/26 (26) | 13/26 | 26/26 (26) | 13/26 | 5/10 |
+| money-transfer | 1 s | 665 (662) | 665/664 | 663/663 | 665/665 (665) | 0/665 | 0/664 (663) | 0/663 | 0/0 |
+| money-transfer | 29 s | 61 (61) | 61/61 | 61/61 | 61/61 (61) | 0/61 | 0/61 (61) | 0/61 | 0/0 |
+| money-transfer | 60 s | 22 (22) | 22/22 | 22/22 | 22/22 (22) | 0/22 | 0/22 (22) | 0/22 | 0/14 |
+| compose-post | 1 s | 1566 (1565) | 1566/1566 | 1565/1565 | 1409/1565 (1565) | 827/1565 | 411/1565 (1565) | 0/1565 | 0/0 |
+| compose-post | 29 s | 191 (190) | 191/191 | 191/191 | 154/191 (191) | 61/191 | 34/191 (191) | 0/191 | 0/0 |
+| compose-post | 60 s | 82 (82) | 82/82 | 82/82 | 64/82 (82) | 28/82 | 9/82 (82) | 0/82 | 11/42 |
+| hotel-reserve | 1 s | 663 (662) | 663/663 | 663/663 | 663/663 (663) | 402/663 | 0/663 (663) | 0/662 | 0/0 |
+| hotel-reserve | 29 s | 61 (61) | 61/61 | 61/61 | 61/61 (61) | 28/61 | 0/61 (61) | 0/61 | 0/0 |
+| hotel-reserve | 60 s | 22 (22) | 22/22 | 22/22 | 22/22 (22) | 13/22 | 0/22 (22) | 0/22 | 5/14 |
+
+The 5 s rows, in the source file, fall between the 1 s and 29 s rows.
+
+What experiment 21 shows:
+
+- **The duration tail alone produces overlapping executions.** With a 29 s timeout, 2.6–9.6% of workflows outlive it and get a second execution while the first is still running; with 60 s, 1.1–4.1%. `compose-post`, with six remote calls, is most exposed. The counts match the prediction from the trace within 1%, so the client logic adds nothing beyond the durations.
+- **Without keys and a conditional commit, every such workflow is damaged.** Under `retry` and `dedup`, every overlapping workflow ended with a duplicate effect. Under `steps`, so did every one in three of the workflows and 78–90% in `compose-post`, and every overlapping workflow's progress record overran.
+- **The conditional commit protects the record, not an effect that two executions send at once.** With keys where the real sinks have them (`steps-idem-cas`), `money-transfer` had no violations, but the other three still duplicated their unkeyed effects in 32–61% of overlapping workflows. The later execution starts a full timeout behind, so it often reaches a step after the first execution has recorded it, adopts that progress and skips the call. It duplicates the effect only when it starts an unkeyed call before the first execution records that step. Adding keys at the developer's own databases removes all of these for `compose-post` and `hotel-reserve`. Nothing removes them for Rocket Rides' email: 13 of 26 overlapping workflows at 60 s sent it twice.
+- **Keys without the conditional commit fail here as in experiment 19.** With keys everywhere they can go but no conditional commit (`steps-idem+app-keys`), every overlapping workflow's progress record overran. `money-transfer` and `hotel-reserve` showed no violation yet, because nothing later trusted the inflated record. In `compose-post`, the second execution often generated its own post ID before the first had recorded one, so the post was stored twice (1,060 duplicate effects at 1 s), and 75 replies reported completion while effects were still missing. With the conditional commit, the second execution's record of the ID conflicts, and it adopts the recorded ID instead.
+- **A lock prevents overlap only while it is valid.** With Rocket Rides' 90 s lock, every re-sent request within 90 s got 409 Conflict, and no workflow had overlapping executions at timeouts of 1, 5 and 29 s. At 60 s, the third request arrives 120 s after the first, finds the lock expired and takes it over while the first execution is still running: 10–42 workflows per workflow type overlapped, and the unkeyed effects were duplicated in 5–11 of them. A lock is a lease, so it has the limit described in experiment 19. It also has a cost not measured here: after a crash, the lock blocks every retry until it expires, which is why Rocket Rides runs a separate "completer" process to finish such requests.
+
+### Experiment 22: what step tracking costs at real step durations
+
+Experiments 4, 7 and 11 measured cost with effects that take no time or 2 ms, where durable writes dominate. Here every remote call takes its trace duration in real time, capped at 2 s to keep runs short (the cap removes the longest calls, so it can only overstate relative overhead). fsync is on with group commit, 32 workflows are in flight, and there are no failures. Each strategy runs the same 400 workflows with the same durations, in 4 rounds with strategies interleaved. So the added latency is measured per workflow: its latency minus the same workflow's latency under `retry`. A durable write is a write to the progress log; in `rocket-rides`, `retry` and `dedup` also write the two local steps to the application database, a log on the same disk. External calls do no I/O here, since their durations already include it. Source: [results/workloads_cost.md](results/workloads_cost.md), [results/workloads_cost_summary.csv](results/workloads_cost_summary.csv), per-workflow latencies in [results/workloads_cost.csv](results/workloads_cost.csv).
+
+| workflow | strategy | median latency, ms | median added, ms | p90 added, ms | median added | p90 added | durable writes per workflow |
+|---|---|---|---|---|---|---|---|
+| rocket-rides | retry | 291 | — | — | — | — | 2 |
+| rocket-rides | dedup | 291 | 2.5 | 6.7 | 0.4% | 19% | 3 |
+| rocket-rides | steps | 295 | 6.2 | 11.4 | 1.4% | 37% | 4 |
+| rocket-rides | steps-idem-cas | 298 | 7.3 | 12.5 | 1.8% | 45% | 4 |
+| money-transfer | retry | 379 | — | — | — | — | 0 |
+| money-transfer | dedup | 380 | 2.5 | 5.1 | 0.5% | 28% | 1 |
+| money-transfer | steps | 393 | 5.7 | 9.9 | 1.4% | 57% | 2 |
+| money-transfer | steps-idem-cas | 383 | 5.3 | 8.4 | 1.1% | 51% | 2 |
+| compose-post | retry | 2,253 | — | — | — | — | 0 |
+| compose-post | dedup | 2,257 | 2.8 | 5.6 | 0.1% | 0.6% | 1 |
+| compose-post | steps | 2,267 | 19.2 | 24.6 | 0.8% | 3.0% | 6 |
+| compose-post | steps-idem-cas | 2,268 | 19.2 | 24.8 | 0.8% | 3.2% | 6 |
+| hotel-reserve | retry | 379 | — | — | — | — | 0 |
+| hotel-reserve | dedup | 382 | 2.4 | 4.3 | 0.5% | 22% | 1 |
+| hotel-reserve | steps | 385 | 4.8 | 8.1 | 1.1% | 44% | 2 |
+| hotel-reserve | steps-idem-cas | 383 | 4.6 | 7.9 | 1.1% | 46% | 2 |
+
+An fsync took 2.0–2.7 ms on average in these runs.
+
+What experiment 22 shows:
+
+- **At real step durations, step tracking costs about one durable write per step, and that is small next to a typical remote call.** It added a median of 4.6–19 ms per workflow (2.3–3.2 ms per step), 0.8–1.8% of the median workflow's latency. Experiments 4 and 7 found 1.7–1.9× lower throughput because their effects took no time, so durable writes were all the work there was. With trace durations, the same writes are a rounding error for most workflows.
+- **Workflows made of very short calls still pay a lot.** About a quarter of the trace's calls take 4 ms or less. At the 90th percentile of relative overhead, step tracking added 37–57% to the two-call workflows. `compose-post`, with six calls, almost always contains a slow one, so its p90 stays at 3%.
+- **Keys and the conditional commit cost nothing measurable here.** `steps-idem-cas` and `steps` differ by at most 1.2 ms in median added latency, within run-to-run noise.
+- **Local writes cost nothing extra under step tracking.** In `rocket-rides`, each local write commits in the same transaction as its step record, so `steps` does 4 durable writes rather than the 6 it would need if the two local writes were separate.
+
+These latencies come from one laptop's fsync. On storage with faster durable writes, the added latency would shrink in proportion.
+
 ## The targeted improvement
 
 **Gap chosen:** the one-step uncertain window in `steps` (effect applied, commit lost), because experiments 1 and 2 show it is the only remaining source of error once step tracking is in place.
@@ -564,7 +693,7 @@ What this shows:
 
 ## Conclusions
 
-The research question was: which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose? Across 19 experiments, the answers are:
+The research question was: which recovery mechanism is sufficient for a given failure, and what correctness and performance costs does it impose? Across 22 experiments, the answers are:
 
 1. **Retries alone are sufficient only for crashes before the first effect.** Every later failure, including a lost reply and a repeated request, reapplies effects, and the damage grows with how far the workflow got (experiments 1, 2, 6).
 2. **Request deduplication is sufficient for lost replies and repeated requests, and nothing else.** Any crash before the response record is written reruns the whole workflow. Under random process kills it was no better than retries (experiments 1, 6, 15).
@@ -581,17 +710,25 @@ The research question was: which recovery mechanism is sufficient for a given fa
    - Step tracking roughly halves throughput (1.7–1.9× fewer workflows per second in the interleaved runs) because it doubles the durable writes. Under concurrency on one disk the gap grows to about 3×, because the two logs' fsyncs collide (experiments 4, 7, 11, 13).
    - The idempotency key adds no engine writes. It costs about 4–5% throughput from CPU work, up to about 10% with fsync on short workflows, and about 2× the sink's bytes per effect (experiments 7, 11).
    - Durable state also slows restarts: restart time grows with the log until it is checkpointed and truncated (experiments 8, 10, 17). Truncation then shifts the retention problem to the sink's key table (experiment 16).
+   - These ratios assume effects that take no time. With step durations from the Azure Functions trace, step tracking added a median of 1–2% to a workflow's latency (one durable write of 2–3 ms per step). Only workflows made of millisecond calls paid tens of percent (experiment 22).
 7. **Two engineering findings matter as much as the recovery mechanism for performance.**
    - Group commit removes durable writes as the throughput limit: 8–15× more throughput at 32 clients, and no limit reached up to 102,400 requests per second in open loop. Step tracking's cost then shows up as latency (about 3× `retry`'s) rather than throughput (experiments 11, 12, 18).
    - Admission control keeps throughput at capacity under overload instead of letting it collapse (experiment 14).
 
    Neither affects correctness.
+8. **On workflows from real applications, the answers hold, with refinements that the synthetic workflow could not show (experiments 20–22).**
+   - Writes to the application's own database are protected by step tracking at no extra cost when they commit in the same transaction as the step record. Under `retry` and `dedup` they repeat like any other effect.
+   - A naturally idempotent write, such as an insert under a unique ID, is safe to repeat only if the ID it uses was recorded. Re-running the step that generates the ID creates a second entity: under `retry` and `dedup`, and under overlapping executions without the conditional commit.
+   - Keys protect only the sinks that honour them. As built, only the money transfer had no violation at any failure point. Compose-post and hotel reservation needed keys added at the developer's own databases. Rocket Rides' receipt email cannot be protected by any mechanism here, because the email provider takes no key: half of all random crashes during a ride request sent it twice.
+   - The tail of real step durations is enough to cause overlapping executions. With a 29 s client timeout, 2.6–9.6% of workflows got a second execution while the first was still running. Keys with the conditional commit protected the record and every keyed effect. A lock like Rocket Rides' prevented the overlap only while the lock was valid.
 
 ## Limits of these results
 
 - Experiments 1–4, 7, 11–14 and 16–19 run in one process (crashes, where there are any, are simulated); experiments 5, 6, 8, 9, 10 and 15 use real server or sink processes and `SIGKILL`. None covers power loss or machine failure, so torn writes and lost unsynced data are out of scope.
 - The retention experiment (16) is simulated with time in ticks and a chosen delay distribution; real retry delays would have to be measured.
-- Every workload is synthetic: the effect is "increment a counter by one", and every step is deterministic. A step whose effect depends on non-deterministic input would need its input recorded before the effect for a replay to be safe.
+- Experiments 1–19 use a synthetic workload: the effect is "increment a counter by one", and every step is deterministic. A step whose effect depends on non-deterministic input would need its input recorded before the effect for a replay to be safe; experiment 20 shows this with a generated post ID.
+- Experiments 20–22 take each workflow's steps from real code, but every external system is still simulated: effects are counters and sets in memory, not calls to Stripe, MongoDB or an email provider. Every remote call draws its duration from one distribution, because the trace does not say which call is which. The trace's "orchestration" group mixes orchestrators with activities, and its percentiles are of 30-second averages, so per-invocation tails are wider than the ones used here.
+- Experiment 21 runs at 1/20 of trace speed in one process. Durations and timeouts scale together, but timer and scheduling noise does not; its re-send counts matched the prediction from the trace within 1%.
 - Experiments 6, 15 and 19 depend on OS timing (kills at random times, overlapping executors), so their counts are not exactly reproducible; experiments 1, 2, 5, 9 and 16 are deterministic.
 - Experiments 4 and 11 ran each strategy back to back rather than interleaved, so their cross-strategy ratios carry drift; experiments 7 and 13 repeat the comparison interleaved.
 - Performance numbers come from one laptop (Apple silicon, macOS, where Go's fsync issues `F_FULLFSYNC`). Experiment 7 repeats each cell 5 times, experiments 11, 12, 14, 17 and 18 three times, and experiment 4 once. Linux was not tested.
@@ -600,8 +737,9 @@ The research question was: which recovery mechanism is sufficient for a given fa
 
 ## Future work
 
-The questions the project set out to answer are answered, and every follow-up raised along the way has been carried out (experiments 5–19). What remains is outside the prototype's scope:
+The questions the project set out to answer are answered, and every follow-up raised along the way has been carried out (experiments 5–19). Experiments 20–22 then checked the answers on workflows from real applications. What remains is outside the prototype's scope:
 
 1. **Other platforms and storage.** Repeat the performance experiments on Linux and with the progress log and the sink on separate disks or machines. Experiment 13 shows part of step tracking's cost on this laptop comes from both logs sharing one disk.
-2. **A real external API.** Replace the synthetic counter with an effect that has its own semantics (for example a mock payment service), and test steps whose input is not deterministic, which would need their input recorded before the effect.
-3. **Load shedding.** Experiment 14 shows admission control keeps throughput at capacity but not latency; rejecting requests past capacity would bound latency.
+2. **Real external systems.** Experiments 20–22 take workflow shapes from real applications, but the sinks are simulated. Running the same four workflows against Stripe's test mode, MongoDB and Redis would check the key and upsert semantics assumed here, and give per-service call durations instead of one distribution for every call.
+3. **Real arrival patterns.** `data/azure2019/orchestration_minutes.csv` holds per-minute arrivals from the trace. The busiest Durable Functions application is idle for most of each day and then runs at about 12,000 invocations per minute for hours. Replaying such a pattern through the open-loop harness of experiments 12 and 14 would test admission control under a real load shape.
+4. **Load shedding.** Experiment 14 shows admission control keeps throughput at capacity but not latency; rejecting requests past capacity would bound latency.

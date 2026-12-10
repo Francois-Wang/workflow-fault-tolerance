@@ -247,3 +247,67 @@ func TestOverlapConditionalCommit(t *testing.T) {
 		}
 	}
 }
+
+// Real workflows (experiment 20a): which steps a strategy leaves exposed.
+func TestRealWorkloads(t *testing.T) {
+	wl := func(name string) *Workload {
+		for i := range realWorkloads {
+			if realWorkloads[i].Name == name {
+				return &realWorkloads[i]
+			}
+		}
+		t.Fatalf("no workload %s", name)
+		return nil
+	}
+	v := func(label string) wlVariant {
+		for _, x := range wlVariants {
+			if x.label == label {
+				return x
+			}
+		}
+		t.Fatalf("no variant %s", label)
+		return wlVariant{}
+	}
+	one := func(w *Workload, label, pt string, step int) wlVerdict {
+		s := newWLServer(w, v(label), nil, nil)
+		o, br := wlClient(s, "wf", &crashPlan{point: pt, step: step}, false, 10)
+		return wlOracle(s.world, w, "wf", o, br)
+	}
+	cases := []struct {
+		wl, variant, pt string
+		step            int
+		wantDup         []int
+		wantMiss        []int
+	}{
+		// Rocket Rides as built: Stripe's key covers the charge, nothing covers the email
+		{"rocket-rides", "steps-idem-cas", "after_effect", 1, nil, nil},
+		{"rocket-rides", "steps-idem-cas", "after_effect", 3, []int{3}, nil},
+		// its local writes share a transaction with the recovery point
+		{"rocket-rides", "steps", "before_commit", 0, nil, nil},
+		{"rocket-rides", "dedup", "after_effect", 1, []int{0, 1}, nil},
+		// the bank's reference IDs make the transfer safe
+		{"money-transfer", "steps-idem-cas", "after_effect", 0, nil, nil},
+		{"money-transfer", "steps", "after_effect", 0, []int{0}, nil},
+		// an upsert is safe to repeat only with the recorded ID
+		{"compose-post", "steps", "after_effect", 3, nil, nil},
+		{"compose-post", "retry", "after_effect", 3, []int{1, 3}, nil},
+		{"compose-post", "steps-idem-cas", "after_effect", 4, []int{4}, nil},
+		{"compose-post", "steps-idem-cas+app-keys", "after_effect", 4, nil, nil},
+		{"hotel-reserve", "steps-commit-first", "after_commit", 1, nil, []int{1}},
+	}
+	for _, c := range cases {
+		got := one(wl(c.wl), c.variant, c.pt, c.step)
+		// fmt prints a nil and an empty slice the same way
+		if fmt.Sprint(got.DupSteps) != fmt.Sprint(c.wantDup) || fmt.Sprint(got.MissSteps) != fmt.Sprint(c.wantMiss) || !got.Recovered {
+			t.Errorf("%s %s %s:%d: duplicated %v (want %v), missing %v (want %v)", c.wl, c.variant, c.pt, c.step, got.DupSteps, c.wantDup, got.MissSteps, c.wantMiss)
+		}
+	}
+	// The lock (Rocket Rides' locked_at) turns a concurrent request into 409.
+	s := newWLServer(wl("money-transfer"), wlVariant{label: "lock", strat: StepsIdemCAS, lockS: 90}, nil, nil)
+	if s.acquire("wf") == 0 {
+		t.Fatal("first acquire failed")
+	}
+	if _, err := s.handle("wf", nil); err != errConflict {
+		t.Errorf("concurrent request: got %v, want 409 Conflict", err)
+	}
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Reproduce every file in results/ and traces*/.
 #
-# Takes about 40 minutes on an Apple silicon laptop. Close other programs
+# Takes about 50 minutes on an Apple silicon laptop. Close other programs
 # first: the performance experiments are sensitive to other disk activity.
-# Correctness results of experiments 1, 2, 5, 9 and 16 are deterministic and
+# Correctness results of experiments 1, 2, 5, 9, 16, 20a and 20b are deterministic and
 # should match the committed files exactly; everything else depends on the
 # machine and the run.
 set -euo pipefail
@@ -45,6 +45,11 @@ run periodic    periodic_checkpoint.md
 run highrate    high_rate.md
 run sustained   sustained_rate.md
 run overlap     overlap.md
+# experiments 20-22: real workflows with trace durations (needs data/azure2019/)
+run wlmatrix    workloads_matrix.md
+run wlcrash     workloads_crash.md
+run wltimeout   workloads_timeout.md
+run wlcost      workloads_cost.md
 
 python3 plots.py
 echo "done ($(date +%T))"
